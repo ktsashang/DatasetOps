@@ -1,0 +1,187 @@
+
+import json
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from services.csv_service import (
+    CSVFileTooLargeError,
+    CSVServiceError,
+    read_csv_upload,
+)
+from services.column_profiler import profile_columns
+from services.advanced_quality_analyzer import analyze_advanced_quality
+from services.cleaning_recommender import recommend_missing_value_treatment
+from services.quality_analyzer import analyze_dataset_quality
+from services.validation import validate_dataset
+
+app = FastAPI(
+    title="DatasetOps API",
+    description="Agentic AI Development Workspace",
+    version="0.2.0"
+)
+
+@app.get("/")
+def home():
+    return {
+        "message": "Welcome to DatasetOps!",
+        "status": "running",
+        "version": "0.2.0"
+    }
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "healthy"}
+
+
+def csv_http_error(error: CSVServiceError) -> HTTPException:
+    """Convert a CSV service failure into an HTTP response."""
+    if isinstance(error, CSVFileTooLargeError):
+        status_code = 413
+    else:
+        status_code = 400
+
+    return HTTPException(status_code=status_code, detail=str(error))
+
+
+@app.post("/datasets/preview", tags=["Datasets"])
+async def preview_dataset(file: UploadFile = File(...)):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    df = parsed_upload.dataframe
+    file_size_bytes = parsed_upload.file_size_bytes
+
+    # 4. Calculate missing values
+    missing_values = df.isnull().sum()
+
+    # 5. Generate column-level information
+    column_profiles = []
+
+    for column in df.columns:
+        missing_count = int(missing_values[column])
+
+        column_profiles.append({
+            "column_name": str(column),
+            "data_type": str(df[column].dtype),
+            "missing_values": missing_count,
+            "missing_percentage": round(
+                (missing_count / len(df)) * 100, 2
+            ),
+            "unique_values": int(df[column].nunique())
+        })
+
+    # 6. Generate preview
+    preview = json.loads(
+        df.head(5).to_json(orient="records")
+    )
+
+    # 7. Return dataset report
+    return {
+        "message": "Dataset uploaded and profiled successfully.",
+        "dataset": {
+            "filename": parsed_upload.filename,
+            "file_size_bytes": file_size_bytes,
+            "total_rows": len(df),
+            "total_columns": len(df.columns),
+            "duplicate_rows": int(df.duplicated().sum()),
+            "total_missing_values": int(missing_values.sum()),
+            "columns": column_profiles,
+            "preview": preview
+        }
+    }
+
+
+@app.post("/datasets/validate", tags=["Datasets"])
+async def validate_uploaded_dataset(
+    file: UploadFile = File(...),
+    target_column: str = Form(...)
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    df = parsed_upload.dataframe
+
+    result = validate_dataset(df, target_column)
+
+    return {
+        "message": "Dataset validation completed.",
+        "validation": result
+    }
+
+
+@app.post("/datasets/analyze-quality", tags=["Datasets"])
+async def analyze_uploaded_dataset_quality(
+    file: UploadFile = File(...),
+    include_examples: bool = Query(default=False),
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    quality_analysis = analyze_dataset_quality(parsed_upload.dataframe)
+    advanced_quality_analysis = analyze_advanced_quality(
+        parsed_upload.dataframe,
+        include_examples=include_examples,
+    )
+
+    return {
+        "message": "Dataset quality analysis completed.",
+        "filename": parsed_upload.filename,
+        "quality_analysis": quality_analysis,
+        "advanced_quality_analysis": advanced_quality_analysis,
+    }
+
+
+@app.post("/datasets/profile-columns", tags=["Datasets"])
+async def profile_uploaded_dataset_columns(
+    file: UploadFile = File(...),
+    include_samples: bool = False,
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    return {
+        "message": "Dataset columns profiled successfully.",
+        "filename": parsed_upload.filename,
+        "columns": profile_columns(
+            parsed_upload.dataframe,
+            include_samples=include_samples,
+        ),
+    }
+
+
+@app.post("/datasets/recommend-cleaning", tags=["Datasets"])
+async def recommend_uploaded_dataset_cleaning(
+    file: UploadFile = File(...),
+    target_column: str | None = Form(default=None),
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    requested_target = (
+        target_column
+        if target_column is not None and target_column.strip()
+        else None
+    )
+    try:
+        cleaning_recommendations = recommend_missing_value_treatment(
+            parsed_upload.dataframe,
+            target_column=requested_target,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        "message": "Missing-value treatment recommendations generated.",
+        "filename": parsed_upload.filename,
+        "cleaning_recommendations": cleaning_recommendations,
+    }

@@ -9,6 +9,7 @@ from services.csv_service import (
 )
 from services.column_profiler import profile_columns
 from services.advanced_quality_analyzer import analyze_advanced_quality
+from services.cleaning_executor import apply_approved_cleaning
 from services.cleaning_recommender import recommend_missing_value_treatment
 from services.quality_analyzer import analyze_dataset_quality
 from services.validation import validate_dataset
@@ -184,4 +185,37 @@ async def recommend_uploaded_dataset_cleaning(
         "message": "Missing-value treatment recommendations generated.",
         "filename": parsed_upload.filename,
         "cleaning_recommendations": cleaning_recommendations,
+    }
+@app.post("/datasets/apply-cleaning", tags=["Datasets"])
+async def apply_uploaded_dataset_cleaning(
+    file: UploadFile = File(...),
+    target_column: str = Form(...),
+    approved_columns: list[str] = Form(...),
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    # The /docs page can send several items as one comma-separated value
+    columns = parsed_upload.dataframe.columns
+    if len(approved_columns) == 1 and approved_columns[0] not in columns:
+        approved_columns = [
+            name.strip() for name in approved_columns[0].split(",")
+        ]
+
+    try:
+        cleaned_df, changes = apply_approved_cleaning(
+            parsed_upload.dataframe,
+            approved_columns=approved_columns,
+            target_column=target_column,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        "message": "Approved cleaning operations applied successfully.",
+        "filename": parsed_upload.filename,
+        "changes": changes,
+        "cleaned_csv": cleaned_df.to_csv(index=False),
     }

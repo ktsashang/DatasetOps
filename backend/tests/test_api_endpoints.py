@@ -1,3 +1,6 @@
+import csv
+from io import StringIO
+
 from fastapi.testclient import TestClient
 
 from main import app
@@ -442,3 +445,150 @@ def test_recommend_cleaning_oversized_file_returns_413():
     )
 
     assert response.status_code == 413
+
+
+def test_apply_cleaning_approves_two_columns():
+    response = client.post(
+        "/datasets/apply-cleaning",
+        files={
+            "file": (
+                "customers.csv",
+                b"age,city,label\n10,Oslo,0\nNA,Oslo,1\n30,NA,0\n",
+                "text/csv"
+            )
+        },
+        data={
+            "target_column": "label",
+            "approved_columns": ["age", "city"],
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["message"] == "Approved cleaning operations applied successfully."
+    assert body["filename"] == "customers.csv"
+    assert body["changes"] == [
+        {"column_name": "age", "strategy": "median", "cells_filled": 1},
+        {"column_name": "city", "strategy": "mode", "cells_filled": 1},
+    ]
+    cleaned_rows = list(csv.reader(StringIO(body["cleaned_csv"])))
+    assert cleaned_rows[2] == ["20.0", "Oslo", "1"]
+    assert cleaned_rows[3] == ["30.0", "Oslo", "0"]
+
+
+def test_apply_cleaning_leaves_unapproved_column_blank():
+    response = client.post(
+        "/datasets/apply-cleaning",
+        files={
+            "file": (
+                "customers.csv",
+                b"age,city,label\n10,Oslo,0\nNA,NA,1\n30,Lima,0\n",
+                "text/csv"
+            )
+        },
+        data={
+            "target_column": "label",
+            "approved_columns": ["age"],
+        },
+    )
+
+    assert response.status_code == 200
+    cleaned_rows = list(csv.reader(StringIO(response.json()["cleaned_csv"])))
+    assert cleaned_rows[2] == ["20.0", "", "1"]
+
+
+def test_apply_cleaning_cannot_approve_target_column():
+    response = client.post(
+        "/datasets/apply-cleaning",
+        files={
+            "file": (
+                "training.csv",
+                b"score,label\n10,0\nNA,1\n20,0\n",
+                "text/csv"
+            )
+        },
+        data={
+            "target_column": "label",
+            "approved_columns": ["label"],
+        },
+    )
+
+    assert response.status_code == 400
+
+
+def test_apply_cleaning_unknown_column_returns_400():
+    response = client.post(
+        "/datasets/apply-cleaning",
+        files={
+            "file": (
+                "training.csv",
+                b"score,label\n10,0\nNA,1\n20,0\n",
+                "text/csv"
+            )
+        },
+        data={
+            "target_column": "label",
+            "approved_columns": ["unknown"],
+        },
+    )
+
+    assert response.status_code == 400
+
+
+def test_apply_cleaning_requires_approved_columns():
+    response = client.post(
+        "/datasets/apply-cleaning",
+        files={
+            "file": (
+                "training.csv",
+                b"score,label\n10,0\nNA,1\n20,0\n",
+                "text/csv"
+            )
+        },
+        data={"target_column": "label"},
+    )
+
+    assert response.status_code == 422
+
+
+def test_apply_cleaning_unsupported_file_returns_400():
+    response = client.post(
+        "/datasets/apply-cleaning",
+        files={"file": ("training.txt", b"hello", "text/plain")},
+        data={
+            "target_column": "label",
+            "approved_columns": ["score"],
+        },
+    )
+
+    assert response.status_code == 400
+
+
+def test_apply_cleaning_oversized_file_returns_413():
+    response = client.post(
+        "/datasets/apply-cleaning",
+        files={
+            "file": (
+                "large.csv",
+                b"a" * (MAX_UPLOAD_SIZE + 1),
+                "text/csv"
+            )
+        },
+        data={
+            "target_column": "label",
+            "approved_columns": ["score"],
+        },
+    )
+
+    assert response.status_code == 413
+
+
+def test_apply_cleaning_accepts_comma_separated_columns():
+    response = client.post(
+        "/datasets/apply-cleaning",
+        files={"file": ("c.csv", b"age,city,label\n10,Oslo,0\nNA,Oslo,1\n30,NA,0\n", "text/csv")},
+        data={"target_column": "label", "approved_columns": "age,city"},
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()["changes"]) == 2

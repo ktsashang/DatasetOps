@@ -13,6 +13,10 @@ from services.cleaning_executor import apply_approved_cleaning
 from services.cleaning_recommender import recommend_missing_value_treatment
 from services.quality_analyzer import analyze_dataset_quality
 from services.validation import validate_dataset
+from services.duplicate_handler import (
+    find_duplicate_rows,
+    remove_duplicate_rows,
+)
 
 app = FastAPI(
     title="DatasetOps API",
@@ -111,6 +115,46 @@ async def validate_uploaded_dataset(
     return {
         "message": "Dataset validation completed.",
         "validation": result
+    }
+
+
+@app.post("/datasets/find-duplicates", tags=["Datasets"])
+async def find_uploaded_dataset_duplicates(file: UploadFile = File(...)):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    return {
+        "message": "Duplicate rows identified.",
+        "filename": parsed_upload.filename,
+        **find_duplicate_rows(parsed_upload.dataframe),
+    }
+
+
+@app.post("/datasets/remove-duplicates", tags=["Datasets"])
+async def remove_uploaded_dataset_duplicates(
+    file: UploadFile = File(...),
+    approved: bool = Form(...),
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    try:
+        cleaned_df, removed_count = remove_duplicate_rows(
+            parsed_upload.dataframe,
+            approved=approved,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        "message": "Approved duplicate rows removed successfully.",
+        "filename": parsed_upload.filename,
+        "removed_count": removed_count,
+        "cleaned_csv": cleaned_df.to_csv(index=False),
     }
 
 

@@ -128,6 +128,66 @@ def test_oversized_file_returns_413():
     )
 
 
+def test_find_duplicates_reports_duplicate_row_numbers():
+    response = client.post(
+        "/datasets/find-duplicates",
+        files={
+            "file": (
+                "customers.csv",
+                b"city,population\nOslo,1\nLima,2\nOslo,1\n",
+                "text/csv",
+            )
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": "Duplicate rows identified.",
+        "filename": "customers.csv",
+        "total_rows": 3,
+        "duplicate_count": 1,
+        "duplicate_row_numbers": [3],
+    }
+
+
+def test_remove_duplicates_requires_approval():
+    response = client.post(
+        "/datasets/remove-duplicates",
+        files={
+            "file": (
+                "customers.csv",
+                b"city,population\nOslo,1\nOslo,1\n",
+                "text/csv",
+            )
+        },
+        data={"approved": "false"},
+    )
+
+    assert response.status_code == 400
+
+
+def test_remove_duplicates_returns_cleaned_csv_after_approval():
+    response = client.post(
+        "/datasets/remove-duplicates",
+        files={
+            "file": (
+                "customers.csv",
+                b"city,population\nOslo,1\nOslo,1\nLima,2\n",
+                "text/csv",
+            )
+        },
+        data={"approved": "true"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": "Approved duplicate rows removed successfully.",
+        "filename": "customers.csv",
+        "removed_count": 1,
+        "cleaned_csv": "city,population\nOslo,1\nLima,2\n",
+    }
+
+
 def test_analyze_quality_valid_csv():
     response = client.post(
         "/datasets/analyze-quality",

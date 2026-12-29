@@ -18,6 +18,7 @@ from services.duplicate_handler import (
     remove_duplicate_rows,
 )
 from services.target_analyzer import analyze_target
+from services.model_trainer import train_baseline_model
 
 app = FastAPI(
     title="DatasetOps API",
@@ -288,4 +289,26 @@ async def analyze_uploaded_dataset_target(
         "message": "Target analysis completed.",
         "filename": parsed_upload.filename,
         "target_analysis": target_analysis,
+    }
+
+
+@app.post("/datasets/train-baseline", tags=["Datasets"])
+async def train_uploaded_dataset_baseline(
+    file: UploadFile = File(...),
+    target_column: str = Form(...),
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    try:
+        training = train_baseline_model(parsed_upload.dataframe, target_column)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        "message": "Baseline model trained.",
+        "filename": parsed_upload.filename,
+        "training": training,
     }

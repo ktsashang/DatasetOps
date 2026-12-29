@@ -1,0 +1,189 @@
+"""Train a simple baseline model without leaking test data into training."""
+
+import numpy as np
+import pandas as pd
+from pandas.api.types import infer_dtype, is_bool_dtype, is_numeric_dtype
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    f1_score,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+)
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+from services.cleaning_recommender import _is_datetime_column
+from services.quality_analyzer import (
+    _has_identifier_name_hint,
+    analyze_dataset_quality,
+)
+from services.target_analyzer import analyze_target
+
+MIN_LABELLED_ROWS = 50
+MIN_ROWS_PER_CLASS = 5
+TEST_SIZE = 0.2
+RANDOM_SEED = 42
+
+
+def _exclusion_reason(name, column, identifier_columns):
+    """Return why a column should not be a feature, or None to keep it."""
+    values = column.dropna()
+    distinct = values.nunique()
+    if str(name) in identifier_columns or _has_identifier_name_hint(name):
+        return "Looks like an identifier."
+    if distinct <= 1:
+        return "Empty or has only one value."
+    if _is_datetime_column(column, infer_dtype(column, skipna=True)):
+        return "Dates need separate preparation."
+    is_text = is_bool_dtype(column) or not is_numeric_dtype(column)
+    if is_text and distinct > 20 and distinct / len(values) > 0.5:
+        return "Too many different text values."
+    return None
+
+
+def _prepare_features(features):
+    """Split columns into numeric and categorical, without filling anything."""
+    features = features.copy()
+    numeric, categorical = [], []
+    for name in features.columns:
+        column = features[name]
+        if is_numeric_dtype(column) and not is_bool_dtype(column):
+            features[name] = column.astype("float64").replace(
+                [np.inf, -np.inf], np.nan
+            )
+            numeric.append(name)
+        else:
+            text = column.astype(object)
+            features[name] = text.map(
+                lambda value: np.nan if pd.isna(value) else str(value)
+            ).astype(object)
+            categorical.append(name)
+    return features, numeric, categorical
+
+
+def _build_pipeline(model, numeric, categorical):
+    """Every fill value and encoding is learned inside the pipeline."""
+    numeric_steps = Pipeline([
+        ("fill", SimpleImputer(strategy="median", keep_empty_features=True)),
+        ("scale", StandardScaler()),
+    ])
+    categorical_steps = Pipeline([
+        ("fill", SimpleImputer(strategy="most_frequent", keep_empty_features=True)),
+        ("encode", OneHotEncoder(handle_unknown="ignore")),
+    ])
+    prepare = ColumnTransformer([
+        ("numeric", numeric_steps, numeric),
+        ("categorical", categorical_steps, categorical),
+    ])
+    return Pipeline([("prepare", prepare), ("model", model)])
+
+
+def _scores(task_type, actual, predicted):
+    if task_type == "classification":
+        scores = {
+            "accuracy": accuracy_score(actual, predicted),
+            "balanced_accuracy": balanced_accuracy_score(actual, predicted),
+            "f1_macro": f1_score(actual, predicted, average="macro", zero_division=0),
+        }
+    else:
+        scores = {
+            "mae": mean_absolute_error(actual, predicted),
+            "rmse": mean_squared_error(actual, predicted) ** 0.5,
+            "r2": r2_score(actual, predicted),
+        }
+    return {name: round(float(value), 4) for name, value in scores.items()}
+
+
+def train_baseline_model(df: pd.DataFrame, target_column: str) -> dict:
+    """Train on 80% of labelled rows and score on the other 20%."""
+    if df.columns.duplicated().any():
+        raise ValueError("Column names must be unique.")
+    task_type = analyze_target(df, target_column)["task_type"]
+    if task_type not in ("classification", "regression"):
+        raise ValueError(f"Cannot train: the target type is {task_type}.")
+
+    data = df[df[target_column].notna()]
+    if len(data) < MIN_LABELLED_ROWS:
+        raise ValueError(
+            f"Cannot train: at least {MIN_LABELLED_ROWS} labelled rows are needed."
+        )
+
+    if task_type == "classification":
+        target = data[target_column].astype(str)
+        if target.value_counts().min() < MIN_ROWS_PER_CLASS:
+            raise ValueError(
+                f"Cannot train: every class needs at least {MIN_ROWS_PER_CLASS} rows."
+            )
+    else:
+        target = data[target_column].astype("float64")
+        if not np.isfinite(target).all():
+            raise ValueError("Cannot train: the target contains infinite values.")
+
+    identifiers = analyze_dataset_quality(data)["identifier_columns"]
+    used, excluded = [], []
+    for name in data.columns:
+        if name == target_column:
+            continue
+        reason = _exclusion_reason(name, data[name], identifiers)
+        if reason:
+            excluded.append({"column_name": str(name), "reason": reason})
+        else:
+            used.append(name)
+    if not used:
+        raise ValueError("Cannot train: no usable feature columns.")
+
+    features, numeric, categorical = _prepare_features(data[used])
+    x_train, x_test, y_train, y_test = train_test_split(
+        features,
+        target,
+        test_size=TEST_SIZE,
+        random_state=RANDOM_SEED,
+        stratify=target if task_type == "classification" else None,
+    )
+
+    if task_type == "classification":
+        model_name = "logistic_regression"
+        model = LogisticRegression(max_iter=1000)
+        dummy = DummyClassifier(strategy="most_frequent")
+        main_score = "balanced_accuracy"
+    else:
+        model_name = "ridge_regression"
+        model = Ridge()
+        dummy = DummyRegressor(strategy="mean")
+        main_score = "r2"
+
+    pipeline = _build_pipeline(model, numeric, categorical)
+    pipeline.fit(x_train, y_train)
+    metrics = _scores(task_type, y_test, pipeline.predict(x_test))
+    dummy.fit(x_train, y_train)
+    baseline = _scores(task_type, y_test, dummy.predict(x_test))
+
+    warnings = []
+    if len(y_test) < 30:
+        warnings.append("Fewer than 30 test rows, so scores may change a lot.")
+    if data.duplicated().any():
+        warnings.append("Duplicate rows can make scores look better than they are.")
+    if metrics[main_score] <= baseline[main_score]:
+        warnings.append("The model is no better than simple guessing.")
+    if metrics[main_score] >= 0.999:
+        warnings.append("Near-perfect score: check for a column that reveals the answer.")
+
+    return {
+        "task_type": task_type,
+        "model": model_name,
+        "train_rows": len(x_train),
+        "test_rows": len(x_test),
+        "rows_without_target": int(len(df) - len(data)),
+        "features_used": [str(name) for name in used],
+        "excluded_columns": excluded,
+        "metrics": metrics,
+        "simple_guess_metrics": baseline,
+        "warnings": warnings,
+    }

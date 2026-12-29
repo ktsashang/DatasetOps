@@ -101,8 +101,8 @@ def _scores(task_type, actual, predicted):
     return {name: round(float(value), 4) for name, value in scores.items()}
 
 
-def train_baseline_model(df: pd.DataFrame, target_column: str) -> dict:
-    """Train on 80% of labelled rows and score on the other 20%."""
+def prepare_training_data(df: pd.DataFrame, target_column: str) -> dict:
+    """Check the data and choose features. Nothing is filled or fitted here."""
     if df.columns.duplicated().any():
         raise ValueError("Column names must be unique.")
     task_type = analyze_target(df, target_column)["task_type"]
@@ -140,13 +140,37 @@ def train_baseline_model(df: pd.DataFrame, target_column: str) -> dict:
         raise ValueError("Cannot train: no usable feature columns.")
 
     features, numeric, categorical = _prepare_features(data[used])
-    x_train, x_test, y_train, y_test = train_test_split(
-        features,
-        target,
+    return {
+        "task_type": task_type,
+        "data": data,
+        "features": features,
+        "target": target,
+        "numeric": numeric,
+        "categorical": categorical,
+        "used": used,
+        "excluded": excluded,
+    }
+
+
+def split_data(prepared: dict):
+    """Hold back the same 20% of rows every time."""
+    stratify = prepared["task_type"] == "classification"
+    return train_test_split(
+        prepared["features"],
+        prepared["target"],
         test_size=TEST_SIZE,
         random_state=RANDOM_SEED,
-        stratify=target if task_type == "classification" else None,
+        stratify=prepared["target"] if stratify else None,
     )
+
+
+def train_baseline_model(df: pd.DataFrame, target_column: str) -> dict:
+    """Train on 80% of labelled rows and score on the other 20%."""
+    prepared = prepare_training_data(df, target_column)
+    task_type, data = prepared["task_type"], prepared["data"]
+    numeric, categorical = prepared["numeric"], prepared["categorical"]
+    used, excluded = prepared["used"], prepared["excluded"]
+    x_train, x_test, y_train, y_test = split_data(prepared)
 
     if task_type == "classification":
         model_name = "logistic_regression"

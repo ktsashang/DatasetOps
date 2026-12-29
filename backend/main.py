@@ -19,6 +19,7 @@ from services.duplicate_handler import (
 )
 from services.target_analyzer import analyze_target
 from services.model_trainer import train_baseline_model
+from services.model_comparer import compare_models
 
 app = FastAPI(
     title="DatasetOps API",
@@ -311,4 +312,26 @@ async def train_uploaded_dataset_baseline(
         "message": "Baseline model trained.",
         "filename": parsed_upload.filename,
         "training": training,
+    }
+
+
+@app.post("/datasets/compare-models", tags=["Datasets"])
+async def compare_uploaded_dataset_models(
+    file: UploadFile = File(...),
+    target_column: str = Form(...),
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    try:
+        comparison = compare_models(parsed_upload.dataframe, target_column)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        "message": "Models compared.",
+        "filename": parsed_upload.filename,
+        "comparison": comparison,
     }

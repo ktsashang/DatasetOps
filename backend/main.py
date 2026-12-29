@@ -17,6 +17,7 @@ from services.duplicate_handler import (
     find_duplicate_rows,
     remove_duplicate_rows,
 )
+from services.target_analyzer import analyze_target
 
 app = FastAPI(
     title="DatasetOps API",
@@ -262,4 +263,29 @@ async def apply_uploaded_dataset_cleaning(
         "filename": parsed_upload.filename,
         "changes": changes,
         "cleaned_csv": cleaned_df.to_csv(index=False),
+    }
+
+
+@app.post("/datasets/analyze-target", tags=["Datasets"])
+async def analyze_uploaded_dataset_target(
+    file: UploadFile = File(...),
+    target_column: str = Form(...),
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    try:
+        target_analysis = analyze_target(
+            parsed_upload.dataframe,
+            target_column,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        "message": "Target analysis completed.",
+        "filename": parsed_upload.filename,
+        "target_analysis": target_analysis,
     }

@@ -88,6 +88,49 @@ def test_validate_missing_target_column_returns_422():
     assert response.status_code == 422
 
 
+def test_analyze_target_returns_target_assessment():
+    response = client.post(
+        "/datasets/analyze-target",
+        files={
+            "file": (
+                "training.csv",
+                b"label,feature\n0,first\n1,second\n0,third\n",
+                "text/csv",
+            )
+        },
+        data={"target_column": "label"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["message"] == "Target analysis completed."
+    assert body["filename"] == "training.csv"
+    assert body["target_analysis"] == {
+        "task_type": "classification",
+        "total_rows": 3,
+        "missing_target_count": 0,
+        "unique_count": 2,
+        "smallest_class_percentage": 33.33,
+        "warnings": ["Target has fewer than 50 labelled rows."],
+    }
+
+
+def test_analyze_target_unknown_column_returns_400():
+    response = client.post(
+        "/datasets/analyze-target",
+        files={
+            "file": (
+                "training.csv",
+                b"label,feature\n0,first\n1,second\n",
+                "text/csv",
+            )
+        },
+        data={"target_column": "unknown"},
+    )
+
+    assert response.status_code == 400
+
+
 def test_unsupported_file_returns_400():
     response = client.post(
         "/datasets/preview",

@@ -270,3 +270,12 @@ def test_mixed_time_zones_receive_specialized_review():
 
     assert result["recommended_strategy"] == "specialized_review"
     assert result["recommended_action"] == "review"
+
+
+def test_day_first_slash_dates_receive_specialized_review():
+    result = _recommendation(
+        pd.DataFrame({"date": ["15/01/2026", "20/02/2026", None]})
+    )
+
+    assert result["recommended_strategy"] == "specialized_review"
+    assert result["recommended_action"] == "review"

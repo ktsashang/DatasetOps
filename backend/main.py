@@ -20,6 +20,11 @@ from services.duplicate_handler import (
 from services.target_analyzer import analyze_target
 from services.model_trainer import train_baseline_model
 from services.model_comparer import compare_models
+from services.predictor import (
+    ModelNotFoundError,
+    predict_rows,
+    save_best_model,
+)
 
 app = FastAPI(
     title="DatasetOps API",
@@ -335,3 +340,41 @@ async def compare_uploaded_dataset_models(
         "filename": parsed_upload.filename,
         "comparison": comparison,
     }
+
+
+@app.post("/datasets/save-model", tags=["Models"])
+async def save_uploaded_dataset_model(
+    file: UploadFile = File(...),
+    target_column: str = Form(...),
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    try:
+        saved_model = save_best_model(parsed_upload.dataframe, target_column)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {"message": "Model saved.", "saved_model": saved_model}
+
+
+@app.post("/datasets/predict", tags=["Models"])
+async def predict_uploaded_dataset(
+    file: UploadFile = File(...),
+    model_id: str = Form(...),
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    try:
+        result = predict_rows(model_id.strip(), parsed_upload.dataframe)
+    except ModelNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {"message": "Predictions created.", "result": result}

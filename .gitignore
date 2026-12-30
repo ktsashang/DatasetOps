@@ -5,3 +5,4 @@ __pycache__/
 .env*
 *.csv
 !backend/sample_*.csv
+backend/models/

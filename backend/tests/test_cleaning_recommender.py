@@ -236,7 +236,7 @@ def test_weekday_and_month_names_receive_mode_recommendations(values):
     assert result["recommended_strategy"] == "mode"
 
 
-def test_mixed_time_zones_receive_specialized_review():
+def test_object_mixed_time_zones_receive_specialized_review():
     values = pd.Series(
         [
             pd.Timestamp("2026-01-15 12:00", tz="UTC"),

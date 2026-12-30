@@ -1,3 +1,5 @@
+from pathlib import Path
+from fastapi.responses import FileResponse
 
 import json
 
@@ -378,3 +380,8 @@ async def predict_uploaded_dataset(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     return {"message": "Predictions created.", "result": result}
+
+
+@app.get("/app", include_in_schema=False)
+def web_page():
+    return FileResponse(Path(__file__).parent / "static" / "index.html")

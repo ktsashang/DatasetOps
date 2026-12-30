@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DatasetOps</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f7f6;--ink:#17231f;--line:#c4d3ce;--act:#0b6e63;--on:#fff;--bad:#a3261b}
+@media(prefers-color-scheme:dark){:root{--bg:#101a17;--ink:#e3ede9;--line:#31453e;--act:#5cc7b5;--on:#08231e;--bad:#ff9c91}}
+body{margin:0 auto;max-width:46rem;padding:2rem 1rem 4rem;background:var(--bg);color:var(--ink);font:1rem/1.5 "Avenir Next",system-ui,sans-serif}
+h1{margin:0;font-size:2.2rem}h2{margin:2.5rem 0 .5rem;padding-top:1rem;border-top:2px solid var(--ink);font-size:1.3rem}
+label{display:block;margin:1rem 0 .25rem;font-weight:600}
+input,select,button{font:inherit;color:inherit;max-width:100%}
+select,input[type=text]{width:22rem;padding:.4rem;background:var(--bg);border:1px solid var(--line)}
+button{margin-top:1rem;padding:.55rem 1.1rem;border:0;background:var(--act);color:var(--on);font-weight:600;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}:focus-visible{outline:3px solid var(--act);outline-offset:2px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;margin-top:1rem}
+th,td{border:1px solid var(--line);padding:.35rem .8rem;text-align:left}
+p[role=status]{white-space:pre-line}.bad{color:var(--bad)}
+</style></head><body>
+<h1>DatasetOps</h1>
+<p>Train a model on a CSV file, then predict new rows.</p>
+
+<h2>1. Train</h2>
+<label for="train">Training data (CSV)</label><input id="train" type="file" accept=".csv">
+<label for="target">Column to predict</label><select id="target" disabled></select>
+<div><button id="save" disabled>Train and save model</button></div>
+<p id="trainMsg" role="status"></p><div class="scroll" id="scores"></div>
+
+<h2>2. Predict</h2>
+<label for="model">Model ID</label><input id="model" type="text" placeholder="Filled in after training">
+<label for="fresh">New data (CSV)</label><input id="fresh" type="file" accept=".csv">
+<div><button id="predict">Predict</button></div>
+<p id="predictMsg" role="status"></p><a id="download" hidden download="predictions.csv">Download predictions (CSV)</a>
+<div class="scroll" id="results"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+function say(id, text, bad) { $(id).textContent = text; $(id).className = bad ? "bad" : ""; }
+
+async function send(path, file, fields = {}) {
+  const body = new FormData();
+  body.append("file", file);
+  for (const [key, value] of Object.entries(fields)) body.append(key, value);
+  const response = await fetch("/datasets/" + path, { method: "POST", body });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Request failed (" + response.status + ").");
+  return data;
+}
+
+function table(where, headings, rows) {
+  const t = document.createElement("table");
+  [headings, ...rows].forEach((row, i) => {
+    const tr = t.insertRow();
+    row.forEach(value => {
+      const cell = document.createElement(i ? "td" : "th");
+      cell.textContent = value ?? "";
+      tr.append(cell);
+    });
+  });
+  $(where).replaceChildren(t);
+}
+
+$("train").onchange = async () => {
+  $("target").replaceChildren();
+  $("target").disabled = $("save").disabled = true;
+  $("scores").replaceChildren();
+  const file = $("train").files[0];
+  if (!file) return;
+  say("trainMsg", "Reading the file…");
+  try {
+    const info = (await send("preview", file)).dataset;
+    for (const column of info.columns) $("target").add(new Option(column.column_name));
+    $("target").selectedIndex = info.columns.length - 1;
+    $("target").disabled = $("save").disabled = false;
+    say("trainMsg", `${info.total_rows} rows, ${info.total_columns} columns, ${info.total_missing_values} blank cells, ${info.duplicate_rows} duplicate rows.`);
+  } catch (error) { say("trainMsg", error.message, true); }
+};
+
+$("save").onclick = async () => {
+  $("save").disabled = true;
+  $("scores").replaceChildren();
+  say("trainMsg", "Training. This can take a few seconds…");
+  try {
+    const saved = (await send("save-model", $("train").files[0], { target_column: $("target").value })).saved_model;
+    $("model").value = saved.model_id;
+    say("trainMsg", [`Saved model: ${saved.model.replaceAll("_", " ")}.`,
+      "New data needs these columns: " + saved.required_columns.join(", ") + ".", ...saved.warnings].join("\n"));
+    table("scores", ["Score on unseen test rows", "Value"], Object.entries(saved.test_metrics));
+  } catch (error) { say("trainMsg", error.message, true); }
+  $("save").disabled = false;
+};
+
+$("predict").onclick = async () => {
+  const file = $("fresh").files[0];
+  $("results").replaceChildren();
+  $("download").hidden = true;
+  if (!file || !$("model").value.trim()) return say("predictMsg", "Add a model ID and a CSV file first.", true);
+  $("predict").disabled = true;
+  say("predictMsg", "Predicting…");
+  try {
+    const result = (await send("predict", file, { model_id: $("model").value.trim() })).result;
+    say("predictMsg", [`${result.predictions.length} predictions for ${result.target_column}.`, ...result.warnings].join("\n"));
+    table("results", ["Row", "Prediction", "Confidence"], result.predictions.slice(0, 100).map(p =>
+      [p.row_number, p.prediction, p.confidence === null ? "" : (p.confidence * 100).toFixed(1) + "%"]));
+    URL.revokeObjectURL($("download").href);
+    $("download").href = URL.createObjectURL(new Blob([result.predictions_csv], { type: "text/csv" }));
+    $("download").hidden = false;
+  } catch (error) { say("predictMsg", error.message, true); }
+  $("predict").disabled = false;
+};
+</script></body></html>

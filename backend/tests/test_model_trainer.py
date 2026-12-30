@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
-from services.model_trainer import train_baseline_model
+from services.model_trainer import prepare_training_data, train_baseline_model
 
 client = TestClient(app)
 
@@ -95,6 +95,30 @@ def test_rare_class_is_rejected():
 
     with pytest.raises(ValueError, match="every class"):
         train_baseline_model(df, "churn")
+
+
+def test_complex_target_training_is_rejected_with_column_name():
+    df = pd.DataFrame(
+        {
+            "label": [1 + 2j, 2 + 3j],
+            "feature": [1, 2],
+        }
+    )
+
+    with pytest.raises(ValueError, match="complex-valued columns: label"):
+        prepare_training_data(df, "label")
+
+
+def test_complex_feature_training_is_rejected_with_column_name():
+    df = pd.DataFrame(
+        {
+            "label": [0, 1],
+            "feature": pd.Series([1 + 2j, 2 + 3j], dtype=object),
+        }
+    )
+
+    with pytest.raises(ValueError, match="complex-valued columns: feature"):
+        prepare_training_data(df, "label")
 
 
 def test_result_is_json_safe_repeatable_and_input_unchanged():

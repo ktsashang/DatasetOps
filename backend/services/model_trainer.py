@@ -20,6 +20,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from services.cleaning_recommender import _is_datetime_column
+from services.data_type_utils import is_complex_column
 from services.quality_analyzer import (
     _has_identifier_name_hint,
     analyze_dataset_quality,
@@ -103,6 +104,16 @@ def _scores(task_type, actual, predicted):
 
 def prepare_training_data(df: pd.DataFrame, target_column: str) -> dict:
     """Check the data and choose features. Nothing is filled or fitted here."""
+    complex_columns = [
+        str(column_name)
+        for position, column_name in enumerate(df.columns)
+        if is_complex_column(df.iloc[:, position])
+    ]
+    if complex_columns:
+        raise ValueError(
+            "Cannot train with complex-valued columns: "
+            f"{', '.join(complex_columns)}."
+        )
     if df.columns.duplicated().any():
         raise ValueError("Column names must be unique.")
     task_type = analyze_target(df, target_column)["task_type"]

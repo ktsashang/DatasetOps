@@ -59,6 +59,16 @@ def test_datetime_target_is_unclear():
     assert result["smallest_class_percentage"] is None
 
 
+def test_complex_target_is_unclear_and_warned_as_unsupported():
+    result = analyze_target(
+        pd.DataFrame({"label": [1 + 2j, 2 + 3j]}),
+        "label",
+    )
+
+    assert result["task_type"] == "unclear"
+    assert "Complex-valued targets are unsupported." in result["warnings"]
+
+
 def test_date_string_target_is_unclear():
     df = pd.DataFrame(
         {"label": ["2026-01-01", "2026-01-02", "2026-01-03"]}
@@ -122,6 +132,58 @@ def test_text_target_with_low_cardinality_is_classification():
     )
 
     assert result["task_type"] == "classification"
+
+
+def test_numeric_categorical_target_with_two_classes_is_classification():
+    target = pd.Series(pd.Categorical([1, 2, 1, 2]))
+
+    result = analyze_target(pd.DataFrame({"label": target}), "label")
+
+    assert result["task_type"] == "classification"
+    assert result["smallest_class_percentage"] == 50
+
+
+def test_categorical_target_with_one_observed_class_is_unusable():
+    target = pd.Series(pd.Categorical(["yes", "yes", "yes"]))
+
+    result = analyze_target(pd.DataFrame({"label": target}), "label")
+
+    assert result["task_type"] == "unusable"
+
+
+def test_categorical_target_with_missing_labels_is_classification():
+    target = pd.Series(pd.Categorical(["yes", "no", None, "yes"]))
+
+    result = analyze_target(pd.DataFrame({"label": target}), "label")
+
+    assert result["task_type"] == "classification"
+    assert result["missing_target_count"] == 1
+    assert result["smallest_class_percentage"] == 33.33
+
+
+def test_unused_categorical_classes_do_not_affect_smallest_class_percentage():
+    target = pd.Series(
+        pd.Categorical(
+            ["yes", "yes", "no", "no"],
+            categories=["yes", "no", "unused"],
+        )
+    )
+
+    result = analyze_target(pd.DataFrame({"label": target}), "label")
+
+    assert result["task_type"] == "classification"
+    assert result["smallest_class_percentage"] == 50
+
+
+def test_categorical_datetime_target_is_unclear():
+    target = pd.Series(
+        pd.Categorical(pd.to_datetime(["2026-01-01", "2026-01-02"]))
+    )
+
+    result = analyze_target(pd.DataFrame({"label": target}), "label")
+
+    assert result["task_type"] == "unclear"
+    assert result["smallest_class_percentage"] is None
 
 
 def test_text_target_is_unclear_only_when_both_cardinality_rules_match():

@@ -22,6 +22,15 @@ def test_numerical_column_receives_median_recommendation():
     assert result["requires_human_approval"] is True
 
 
+def test_complex_column_receives_specialized_review():
+    result = _recommendation(
+        pd.DataFrame({"measurement": [1 + 2j, None, 3 + 4j]})
+    )
+
+    assert result["recommended_action"] == "review"
+    assert result["recommended_strategy"] == "specialized_review"
+
+
 def test_categorical_column_receives_mode_recommendation():
     result = _recommendation(
         pd.DataFrame({"city": ["Oslo", "Oslo", "Lima", None]})

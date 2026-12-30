@@ -16,6 +16,7 @@ from services.quality_analyzer import (
     _has_identifier_name_hint,
     analyze_dataset_quality,
 )
+from services.data_type_utils import is_complex_column
 
 
 DATE_TEXT = re.compile(
@@ -122,13 +123,21 @@ def recommend_missing_value_treatment(
         column_role = "target" if column_name == target_column else "feature"
         inferred_type = infer_dtype(column, skipna=True)
 
-        if column_role == "target":
+        if is_complex_column(column):
+            action = "review"
+            strategy = "specialized_review"
+            reason = (
+                "Complex-valued columns require specialized handling before "
+                "a missing-value treatment can be selected."
+            )
+        elif column_role == "target":
             action = "review"
             strategy = "review_missing_target"
             reason = (
                 "Missing target labels require investigation and should not be "
                 "automatically imputed."
             )
+        # A quality flag or ID-like name requires review; names catch repeated IDs.
         elif column_name in identifier_columns or _has_identifier_name_hint(
             column_name
         ):

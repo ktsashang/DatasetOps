@@ -4,6 +4,7 @@ import pandas as pd
 from pandas.api.types import (
     infer_dtype,
     is_bool_dtype,
+    is_datetime64_any_dtype,
     is_complex_dtype,
     is_integer_dtype,
     is_numeric_dtype,
@@ -12,6 +13,7 @@ from pandas.api.types import (
 )
 
 from services.cleaning_recommender import _is_datetime_column
+from services.data_type_utils import is_complex_column
 
 
 def analyze_target(
@@ -36,9 +38,22 @@ def analyze_target(
     unique_count = int(labelled_target.nunique())
 
     kind = infer_dtype(target, skipna=True)
+    complex_target = is_complex_column(target)
+    datetime_categorical_target = isinstance(
+        target.dtype, pd.CategoricalDtype
+    ) and (
+        is_datetime64_any_dtype(target.cat.categories.dtype)
+        or infer_dtype(target.cat.categories, skipna=True) in {"date", "datetime"}
+    )
 
-    if unique_count < 2:
+    if complex_target:
+        task_type = "unclear"
+    elif datetime_categorical_target:
+        task_type = "unclear"
+    elif unique_count < 2:
         task_type = "unusable"
+    elif isinstance(target.dtype, pd.CategoricalDtype):
+        task_type = "classification"
     elif is_bool_dtype(target.dtype) or kind == "boolean":
         task_type = "classification"
     elif _is_datetime_column(target, kind):
@@ -67,12 +82,15 @@ def analyze_target(
     smallest_class_percentage: float | None = None
     if task_type == "classification":
         class_counts = labelled_target.value_counts()
+        class_counts = class_counts[class_counts > 0]
         smallest_class_percentage = round(
             float(class_counts.min() / len(labelled_target) * 100),
             2,
         )
 
     warnings: list[str] = []
+    if complex_target:
+        warnings.append("Complex-valued targets are unsupported.")
     if missing_target_count:
         warnings.append("Target contains missing values.")
     if task_type == "unusable":

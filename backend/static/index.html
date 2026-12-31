@@ -22,6 +22,7 @@ p[role=status]{white-space:pre-line}.bad{color:var(--bad)}
 <h2>1. Train</h2>
 <label for="train">Training data (CSV)</label><input id="train" type="file" accept=".csv">
 <label for="target">Column to predict</label><select id="target" disabled></select>
+<label for="kind">Kind of answer</label><select id="kind"><option value="">Detect automatically</option><option value="classification">A category</option><option value="regression">A number</option></select>
 <div><button id="save" disabled>Train and save model</button></div>
 <p id="trainMsg" role="status"></p><div class="scroll" id="scores"></div>
 
@@ -80,10 +81,14 @@ $("save").onclick = async () => {
   $("scores").replaceChildren();
   say("trainMsg", "Training. This can take a few seconds…");
   try {
-    const saved = (await send("save-model", $("train").files[0], { target_column: $("target").value })).saved_model;
+    const fields = { target_column: $("target").value };
+    if ($("kind").value) fields.task_type = $("kind").value;
+    const saved = (await send("save-model", $("train").files[0], fields)).saved_model;
+    const kind = saved.task_type === "classification" ? "a category" : "a number";
+    const unused = saved.excluded_columns.map(c => `Column not used: ${c.column_name}. ${c.reason}`);
     $("model").value = saved.model_id;
-    say("trainMsg", [`Saved model: ${saved.model.replaceAll("_", " ")}.`,
-      "New data needs these columns: " + saved.required_columns.join(", ") + ".", ...saved.warnings].join("\n"));
+    say("trainMsg", [`Saved model: ${saved.model.replaceAll("_", " ")}, predicting ${kind}.`,
+      "New data needs these columns: " + saved.required_columns.join(", ") + ".", ...unused, ...saved.warnings].join("\n"));
     table("scores", ["Score on unseen test rows", "Value"], Object.entries(saved.test_metrics));
   } catch (error) { say("trainMsg", error.message, true); }
   $("save").disabled = false;

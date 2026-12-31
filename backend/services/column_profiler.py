@@ -1,12 +1,14 @@
 import math
-import numbers
 import re
 from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
 
-from services.identifier_utils import has_identifier_name_hint
+from services.identifier_utils import (
+    has_identifier_name_hint,
+    is_consecutive_integers,
+)
 
 
 _UUID_PATTERN = re.compile(
@@ -44,6 +46,14 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
+def _count_unique(column: pd.Series) -> int:
+    """Count distinct values, including values such as lists that cannot be hashed."""
+    try:
+        return int(column.nunique(dropna=True))
+    except TypeError:
+        return int(column.dropna().map(repr).nunique())
+
+
 def _uuid_pattern_detected(values: list[Any]) -> bool:
     """Check for at least three non-null standard UUID-formatted strings."""
     return (
@@ -76,41 +86,6 @@ def _code_pattern_detected(values: list[Any]) -> bool:
     )
 
 
-def _sequential_integer_pattern_detected(values: list[Any]) -> bool:
-    """Check for three or more consecutive unique integers in any row order."""
-    if len(values) < 3 or any(
-        isinstance(value, bool) or not isinstance(value, numbers.Real)
-        for value in values
-    ):
-        return False
-
-    integers: list[int] = []
-    for value in values:
-        if isinstance(value, numbers.Integral):
-            integers.append(int(value))
-            continue
-
-        numeric_value = float(value)
-        try:
-            numeric_value = float(value)
-        except (OverflowError, TypeError, ValueError):
-            return False
-
-        if not math.isfinite(numeric_value) or not numeric_value.is_integer():
-            return False
-
-        integers.append(int(numeric_value))
-
-    if len(set(integers)) != len(integers):
-        return False
-
-    sorted_integers = sorted(integers)
-    return all(
-        current == previous + 1
-        for previous, current in zip(sorted_integers, sorted_integers[1:])
-    )
-
-
 def _identifier_assessment(
     column_name: object,
     values: list[Any],
@@ -132,7 +107,7 @@ def _identifier_assessment(
     highly_unique = non_null_count >= 2 and uniqueness_ratio >= 0.90
     has_uuid_pattern = _uuid_pattern_detected(values)
     has_code_pattern = _code_pattern_detected(values)
-    has_sequential_pattern = _sequential_integer_pattern_detected(values)
+    has_sequential_pattern = is_consecutive_integers(values)
 
     if has_name_hint:
         reasons.append("The column name contains an identifier-related term.")
@@ -211,7 +186,7 @@ def profile_columns(
         non_null_values = column.dropna().tolist()
         non_null_count = len(non_null_values)
         missing_count = total_rows - non_null_count
-        unique_count = int(column.nunique(dropna=True))
+        unique_count = _count_unique(column)
         uniqueness_ratio = (
             unique_count / non_null_count
             if non_null_count

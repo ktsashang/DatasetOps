@@ -1,15 +1,17 @@
 from pathlib import Path
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
-import json
+from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from services.csv_service import (
     CSVFileTooLargeError,
     CSVServiceError,
     read_csv_upload,
 )
 from services.column_profiler import profile_columns
+from services.dataset_summary import summarize_dataset
 from services.advanced_quality_analyzer import analyze_advanced_quality
 from services.cleaning_executor import apply_approved_cleaning
 from services.cleaning_recommender import recommend_missing_value_treatment
@@ -27,6 +29,9 @@ from services.predictor import (
     predict_rows,
     save_best_model,
 )
+
+# Lets the caller correct the automatic choice; leave it out to detect it.
+TaskType = Literal["classification", "regression"]
 
 app = FastAPI(
     title="DatasetOps API",
@@ -65,46 +70,15 @@ async def preview_dataset(file: UploadFile = File(...)):
     except CSVServiceError as error:
         raise csv_http_error(error) from error
 
-    df = parsed_upload.dataframe
-    file_size_bytes = parsed_upload.file_size_bytes
+    summary = await run_in_threadpool(summarize_dataset, parsed_upload.dataframe)
 
-    # 4. Calculate missing values
-    missing_values = df.isnull().sum()
-
-    # 5. Generate column-level information
-    column_profiles = []
-
-    for column in df.columns:
-        missing_count = int(missing_values[column])
-
-        column_profiles.append({
-            "column_name": str(column),
-            "data_type": str(df[column].dtype),
-            "missing_values": missing_count,
-            "missing_percentage": round(
-                (missing_count / len(df)) * 100, 2
-            ),
-            "unique_values": int(df[column].nunique())
-        })
-
-    # 6. Generate preview
-    preview = json.loads(
-        df.head(5).to_json(orient="records")
-    )
-
-    # 7. Return dataset report
     return {
         "message": "Dataset uploaded and profiled successfully.",
         "dataset": {
             "filename": parsed_upload.filename,
-            "file_size_bytes": file_size_bytes,
-            "total_rows": len(df),
-            "total_columns": len(df.columns),
-            "duplicate_rows": int(df.duplicated().sum()),
-            "total_missing_values": int(missing_values.sum()),
-            "columns": column_profiles,
-            "preview": preview
-        }
+            "file_size_bytes": parsed_upload.file_size_bytes,
+            **summary,
+        },
     }
 
 
@@ -138,7 +112,7 @@ async def find_uploaded_dataset_duplicates(file: UploadFile = File(...)):
     return {
         "message": "Duplicate rows identified.",
         "filename": parsed_upload.filename,
-        **find_duplicate_rows(parsed_upload.dataframe),
+        **await run_in_threadpool(find_duplicate_rows, parsed_upload.dataframe),
     }
 
 
@@ -153,7 +127,8 @@ async def remove_uploaded_dataset_duplicates(
         raise csv_http_error(error) from error
 
     try:
-        cleaned_df, removed_count = remove_duplicate_rows(
+        cleaned_df, removed_count = await run_in_threadpool(
+            remove_duplicate_rows,
             parsed_upload.dataframe,
             approved=approved,
         )
@@ -164,7 +139,7 @@ async def remove_uploaded_dataset_duplicates(
         "message": "Approved duplicate rows removed successfully.",
         "filename": parsed_upload.filename,
         "removed_count": removed_count,
-        "cleaned_csv": cleaned_df.to_csv(index=False),
+        "cleaned_csv": await run_in_threadpool(cleaned_df.to_csv, index=False),
     }
 
 
@@ -178,8 +153,12 @@ async def analyze_uploaded_dataset_quality(
     except CSVServiceError as error:
         raise csv_http_error(error) from error
 
-    quality_analysis = analyze_dataset_quality(parsed_upload.dataframe)
-    advanced_quality_analysis = analyze_advanced_quality(
+    quality_analysis = await run_in_threadpool(
+        analyze_dataset_quality,
+        parsed_upload.dataframe,
+    )
+    advanced_quality_analysis = await run_in_threadpool(
+        analyze_advanced_quality,
         parsed_upload.dataframe,
         include_examples=include_examples,
     )
@@ -205,7 +184,8 @@ async def profile_uploaded_dataset_columns(
     return {
         "message": "Dataset columns profiled successfully.",
         "filename": parsed_upload.filename,
-        "columns": profile_columns(
+        "columns": await run_in_threadpool(
+            profile_columns,
             parsed_upload.dataframe,
             include_samples=include_samples,
         ),
@@ -228,7 +208,8 @@ async def recommend_uploaded_dataset_cleaning(
         else None
     )
     try:
-        cleaning_recommendations = recommend_missing_value_treatment(
+        cleaning_recommendations = await run_in_threadpool(
+            recommend_missing_value_treatment,
             parsed_upload.dataframe,
             target_column=requested_target,
         )
@@ -259,7 +240,8 @@ async def apply_uploaded_dataset_cleaning(
         ]
 
     try:
-        cleaned_df, changes = apply_approved_cleaning(
+        cleaned_df, changes = await run_in_threadpool(
+            apply_approved_cleaning,
             parsed_upload.dataframe,
             approved_columns=approved_columns,
             target_column=target_column,
@@ -271,7 +253,7 @@ async def apply_uploaded_dataset_cleaning(
         "message": "Approved cleaning operations applied successfully.",
         "filename": parsed_upload.filename,
         "changes": changes,
-        "cleaned_csv": cleaned_df.to_csv(index=False),
+        "cleaned_csv": await run_in_threadpool(cleaned_df.to_csv, index=False),
     }
 
 
@@ -286,7 +268,8 @@ async def analyze_uploaded_dataset_target(
         raise csv_http_error(error) from error
 
     try:
-        target_analysis = analyze_target(
+        target_analysis = await run_in_threadpool(
+            analyze_target,
             parsed_upload.dataframe,
             target_column,
         )
@@ -304,6 +287,7 @@ async def analyze_uploaded_dataset_target(
 async def train_uploaded_dataset_baseline(
     file: UploadFile = File(...),
     target_column: str = Form(...),
+    task_type: TaskType | None = Form(default=None),
 ):
     try:
         parsed_upload = await read_csv_upload(file)
@@ -311,7 +295,12 @@ async def train_uploaded_dataset_baseline(
         raise csv_http_error(error) from error
 
     try:
-        training = train_baseline_model(parsed_upload.dataframe, target_column)
+        training = await run_in_threadpool(
+            train_baseline_model,
+            parsed_upload.dataframe,
+            target_column,
+            task_type,
+        )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -326,6 +315,7 @@ async def train_uploaded_dataset_baseline(
 async def compare_uploaded_dataset_models(
     file: UploadFile = File(...),
     target_column: str = Form(...),
+    task_type: TaskType | None = Form(default=None),
 ):
     try:
         parsed_upload = await read_csv_upload(file)
@@ -333,7 +323,12 @@ async def compare_uploaded_dataset_models(
         raise csv_http_error(error) from error
 
     try:
-        comparison = compare_models(parsed_upload.dataframe, target_column)
+        comparison = await run_in_threadpool(
+            compare_models,
+            parsed_upload.dataframe,
+            target_column,
+            task_type,
+        )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -348,6 +343,7 @@ async def compare_uploaded_dataset_models(
 async def save_uploaded_dataset_model(
     file: UploadFile = File(...),
     target_column: str = Form(...),
+    task_type: TaskType | None = Form(default=None),
 ):
     try:
         parsed_upload = await read_csv_upload(file)
@@ -355,7 +351,12 @@ async def save_uploaded_dataset_model(
         raise csv_http_error(error) from error
 
     try:
-        saved_model = save_best_model(parsed_upload.dataframe, target_column)
+        saved_model = await run_in_threadpool(
+            save_best_model,
+            parsed_upload.dataframe,
+            target_column,
+            task_type,
+        )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -373,13 +374,21 @@ async def predict_uploaded_dataset(
         raise csv_http_error(error) from error
 
     try:
-        result = predict_rows(model_id.strip(), parsed_upload.dataframe)
+        result = await run_in_threadpool(
+            predict_rows,
+            model_id.strip(),
+            parsed_upload.dataframe,
+        )
     except ModelNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
-    return {"message": "Predictions created.", "result": result}
+    # A large file gives many predictions, so the JSON is built in a thread too.
+    return await run_in_threadpool(
+        JSONResponse,
+        {"message": "Predictions created.", "result": result},
+    )
 
 
 @app.get("/app", include_in_schema=False)

@@ -227,3 +227,9 @@ def test_mixed_type_values_do_not_crash_pattern_detection():
     )
 
     assert result[0]["identifier"]["status"] == "not_enough_evidence"
+
+
+def test_values_that_cannot_be_hashed_do_not_crash():
+    df = pd.DataFrame({"tags": [["a"], ["b"], ["a"]]})
+
+    assert profile_columns(df)[0]["unique_count"] == 2

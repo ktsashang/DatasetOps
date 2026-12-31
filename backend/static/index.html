@@ -23,6 +23,7 @@ p[role=status]{white-space:pre-line}.bad{color:var(--bad)}
 <label for="train">Training data (CSV)</label><input id="train" type="file" accept=".csv">
 <label for="target">Column to predict</label><select id="target" disabled></select>
 <label for="kind">Kind of answer</label><select id="kind"><option value="">Detect automatically</option><option value="classification">A category</option><option value="regression">A number</option></select>
+<p id="planMsg" role="status"></p><div class="scroll" id="planColumns"></div><div class="scroll" id="planModels"></div>
 <div><button id="save" disabled>Train and save model</button></div>
 <p id="trainMsg" role="status"></p><div class="scroll" id="scores"></div>
 
@@ -60,19 +61,47 @@ function table(where, headings, rows) {
   $(where).replaceChildren(t);
 }
 
+function trainFields() {
+  const fields = { target_column: $("target").value };
+  if ($("kind").value) fields.task_type = $("kind").value;
+  return fields;
+}
+
+let planRun = 0;
+async function showPlan() {
+  const run = ++planRun;  // a slower, older plan must not replace a newer one
+  $("planColumns").replaceChildren();
+  $("planModels").replaceChildren();
+  say("planMsg", "");
+  if ($("target").disabled) return;
+  say("planMsg", "Making a plan…");
+  try {
+    const plan = (await send("plan", $("train").files[0], trainFields())).plan;
+    if (run !== planRun) return;
+    say("planMsg", [`Plan: ${plan.task_type}. ${plan.task_reason}`, plan.score_reason, plan.model_note, ...plan.warnings].join("\n"));
+    table("planColumns", ["Column", "Role", "Blanks", "What happens"], plan.columns.map(c =>
+      [c.column_name, c.role.replaceAll("_", " "), c.missing_count, c.used ? c.steps.join(" ") : c.role === "target" ? c.reason : "Not used. " + c.reason]));
+    table("planModels", ["Order", "Model", "Why"], plan.models.map(m => [m.rank, m.model.replaceAll("_", " "), m.reason]));
+  } catch (error) { if (run === planRun) say("planMsg", error.message, true); }
+}
+$("target").onchange = $("kind").onchange = showPlan;
+
 $("train").onchange = async () => {
   $("target").replaceChildren();
   $("target").disabled = $("save").disabled = true;
   $("scores").replaceChildren();
+  showPlan();
   const file = $("train").files[0];
   if (!file) return;
   say("trainMsg", "Reading the file…");
   try {
     const info = (await send("preview", file)).dataset;
+    if (file !== $("train").files[0]) return;
     for (const column of info.columns) $("target").add(new Option(column.column_name));
     $("target").selectedIndex = info.columns.length - 1;
     $("target").disabled = $("save").disabled = false;
     say("trainMsg", `${info.total_rows} rows, ${info.total_columns} columns, ${info.total_missing_values} blank cells, ${info.duplicate_rows} duplicate rows.`);
+    showPlan();
   } catch (error) { say("trainMsg", error.message, true); }
 };
 
@@ -81,9 +110,7 @@ $("save").onclick = async () => {
   $("scores").replaceChildren();
   say("trainMsg", "Training. This can take a few seconds…");
   try {
-    const fields = { target_column: $("target").value };
-    if ($("kind").value) fields.task_type = $("kind").value;
-    const saved = (await send("save-model", $("train").files[0], fields)).saved_model;
+    const saved = (await send("save-model", $("train").files[0], trainFields())).saved_model;
     const kind = saved.task_type === "classification" ? "a category" : "a number";
     const unused = saved.excluded_columns.map(c => `Column not used: ${c.column_name}. ${c.reason}`);
     $("model").value = saved.model_id;

@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import re
 from dataclasses import dataclass
 from io import BytesIO, TextIOWrapper
 from typing import Protocol
@@ -8,7 +9,11 @@ import pandas as pd
 from pandas.api.types import infer_dtype
 from pandas.errors import EmptyDataError, ParserError
 
-from services.data_type_utils import is_datetime_column
+from services.data_type_utils import (
+    MAX_EXACT_DIGITS,
+    is_datetime_column,
+    is_long_code_column,
+)
 
 
 MAX_UPLOAD_SIZE = 10 * 1024 * 1024
@@ -18,6 +23,8 @@ STR_NA_VALUES = {
     "1.#IND", "1.#QNAN", "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a",
     "nan", "null",
 }
+LONG_DIGITS = re.compile(rb"\d{%d}" % (MAX_EXACT_DIGITS + 1))
+SEARCH_BLOCK = 64 * 1024
 
 
 class AsyncReadableUpload(Protocol):
@@ -91,6 +98,9 @@ def _read_table(contents: bytes, **options) -> pd.DataFrame:
     When rows have more cells than the header, Pandas uses the first columns as
     row labels, which puts every value under the wrong name.
     """
+    # By default Pandas guesses types in chunks, so a large file could hold both
+    # "007" and 7 for the same code.
+    options = {"low_memory": False, **options}
     df = pd.read_csv(BytesIO(contents), **options)
     if df.empty or not _count_extra_cells(contents):
         return df
@@ -110,33 +120,58 @@ def _read_table(contents: bytes, **options) -> pd.DataFrame:
     )
 
 
-def _parse_csv(contents: bytes) -> pd.DataFrame:
-    """Parse CSV bytes, keeping the word "None" when it is a category.
+def _has_long_digits(contents: bytes) -> bool:
+    """Search block by block: one search of a large file would block other requests."""
+    return any(
+        # Blocks overlap, so digits that cross a boundary are still found.
+        LONG_DIGITS.search(contents, start, start + SEARCH_BLOCK + MAX_EXACT_DIGITS)
+        for start in range(0, len(contents), SEARCH_BLOCK)
+    )
+
+
+def _parse_csv(contents: bytes, as_text: bool = False) -> pd.DataFrame:
+    """Parse CSV bytes, keeping text that Pandas would change.
 
     Pandas reads "None" as blank. That is right in number, true/false and date
     columns, but in a text column it can be a real answer (plan = None).
+    Pandas also reads long codes as numbers, which loses zeros and digits.
+
+    With as_text, every cell keeps its original spelling and only blanks are
+    converted. The caller then decides the type of each column.
     """
+    keep_none = {"keep_default_na": False, "na_values": STR_NA_VALUES - {"None"}}
+    if as_text:
+        return _read_table(contents, dtype=str, **keep_none)
+
     df = _read_table(contents)
-    if df.empty or b"None" not in contents:
+    if df.empty or not (b"None" in contents or _has_long_digits(contents)):
         return df
 
-    blank_words = STR_NA_VALUES - {"None"}
-    literal = _read_table(contents, keep_default_na=False, na_values=blank_words)
+    literal = _parse_csv(contents, as_text=True)
     for position in range(len(df.columns)):
         column = df.iloc[:, position]
         kind = infer_dtype(column, skipna=True)
-        if kind == "string" and not is_datetime_column(column, kind):
-            df.isetitem(position, literal.iloc[:, position])
+        original = literal.iloc[:, position]
+        without_none = original.mask(original == "None")
+        if is_long_code_column(column, without_none):
+            df.isetitem(position, without_none)
+        elif kind == "string" and not is_datetime_column(column, kind):
+            df.isetitem(position, original)
     return df
 
 
-async def read_csv_upload(upload: AsyncReadableUpload) -> ParsedCSVUpload:
+async def read_csv_upload(
+    upload: AsyncReadableUpload,
+    as_text: bool = False,
+) -> ParsedCSVUpload:
     """
     Read, validate, and parse an uploaded CSV.
 
     HTTP-specific status codes and FastAPI response details are handled by the
     calling endpoint. Domain-specific CSVServiceError subclasses describe
     failures that do not depend on HTTP or FastAPI.
+
+    Use as_text when the column types are already known, as in prediction.
     """
     filename = validate_csv_filename(upload.filename)
     contents = await upload.read(MAX_UPLOAD_SIZE + 1)
@@ -149,7 +184,7 @@ async def read_csv_upload(upload: AsyncReadableUpload) -> ParsedCSVUpload:
 
     try:
         # Parsing runs in a thread so other requests are not held up.
-        dataframe = await asyncio.to_thread(_parse_csv, contents)
+        dataframe = await asyncio.to_thread(_parse_csv, contents, as_text)
     except CSVServiceError:
         raise
     except UnicodeDecodeError as error:

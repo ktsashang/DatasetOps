@@ -72,3 +72,13 @@ Empty cells and words such as `NA` and `null` are read as blank. The word
 `None` is kept as a category in text columns, and read as blank in number,
 true/false and date columns.
 
+## Consistent predictions
+
+Each saved model remembers how training read every column. Prediction files are
+read as text and converted the same way, so a row gets the same answer whatever
+other rows are in the file, and codes such as `007` keep their zeros.
+
+Models can only store numbers exactly up to 15 digits. A column of longer codes
+is therefore read as text when every value is longer than that, or when a long
+value starts with zero. Decimals and negative numbers are always measurements.
+

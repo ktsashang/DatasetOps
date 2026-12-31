@@ -1,5 +1,7 @@
 # DatasetOps
 
+[![Tests](https://github.com/ktsashang/DatasetOps/actions/workflows/tests.yml/badge.svg)](https://github.com/ktsashang/DatasetOps/actions/workflows/tests.yml)
+
 ## Set up on macOS
 
 From the repository root, create and activate a Python 3.12 virtual
@@ -22,6 +24,8 @@ Run the test suite from `backend/`:
 ```bash
 python -m pytest -q
 ```
+
+GitHub also runs these tests on every pull request and every push to `main`.
 
 Start the API from `backend/`:
 

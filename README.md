@@ -48,11 +48,23 @@ used, but with a warning. The web page at
 [http://127.0.0.1:8000/app](http://127.0.0.1:8000/app) lists every column left
 out.
 
+## Training plan
+
+`POST /datasets/plan` explains what training will do, without training
+anything: the kind of problem, the role and preparation of every column, which
+models are the most promising, and warnings about the data. The web page shows
+the plan as soon as you choose a file.
+
+The columns, steps and models come from the training code itself. The order of
+the models follows simple rules: with fewer than 500 rows, or fewer than 10
+rows per model input, the simplest model comes first. It is only a starting
+guess, because training compares every model and keeps the best one.
+
 ## Choosing the kind of answer
 
 Training detects whether the target is a category or a number. To correct it,
-send `task_type` as `classification` or `regression` to `train-baseline`,
-`compare-models` or `save-model`, or use "Kind of answer" on the web page.
+send `task_type` as `classification` or `regression` to `plan`,
+`train-baseline`, `compare-models` or `save-model`, or use "Kind of answer" on the web page.
 
 ## Blank values
 

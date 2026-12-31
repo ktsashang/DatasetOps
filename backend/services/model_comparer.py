@@ -16,6 +16,7 @@ from services.model_trainer import (
 )
 
 MAX_FOLDS = 5
+SELECTION_SCORES = {"classification": "balanced_accuracy", "regression": "r2"}
 
 
 def _candidates(task_type):
@@ -54,12 +55,11 @@ def compare_models(
     numeric, categorical = prepared["numeric"], prepared["categorical"]
     x_train, x_test, y_train, y_test = split_data(prepared)
 
+    score_name = SELECTION_SCORES[task_type]
     if task_type == "classification":
-        score_name, scoring = "balanced_accuracy", "balanced_accuracy"
         folds = min(MAX_FOLDS, int(y_train.value_counts().min()))
         splitter = StratifiedKFold(folds, shuffle=True, random_state=RANDOM_SEED)
     else:
-        score_name, scoring = "r2", "r2"
         folds = MAX_FOLDS
         splitter = KFold(folds, shuffle=True, random_state=RANDOM_SEED)
 
@@ -71,7 +71,7 @@ def compare_models(
             x_train,
             y_train,
             cv=splitter,
-            scoring=scoring,
+            scoring=score_name,
             error_score="raise",
         )
         leaderboard.append({
@@ -93,10 +93,6 @@ def compare_models(
     warnings = list(prepared["warnings"])
     if best == "simple_guess":
         warnings.append("No model was better than simple guessing.")
-    if len(y_test) < 30:
-        warnings.append("Fewer than 30 test rows, so scores may change a lot.")
-    if prepared["data"].duplicated().any():
-        warnings.append("Duplicate rows can make scores look better than they are.")
     if metrics[score_name] >= 0.999:
         warnings.append("Near-perfect score: check for a column that reveals the answer.")
 

@@ -1,5 +1,7 @@
 """Train a simple baseline model without leaking test data into training."""
 
+import math
+
 import numpy as np
 import pandas as pd
 from pandas.api.types import (
@@ -36,6 +38,13 @@ MIN_ROWS_PER_CLASS = 5
 TEST_SIZE = 0.2
 RANDOM_SEED = 42
 TASK_TYPES = ("classification", "regression")
+EXCLUSION_REASONS = {
+    "identifier": "Looks like an identifier.",
+    "row_numbers": "Looks like row numbers.",
+    "constant": "Empty or has only one value.",
+    "date": "Dates need separate preparation.",
+    "free_text": "Too many different text values.",
+}
 
 
 def _has_unique_whole_numbers(column):
@@ -57,21 +66,21 @@ def _looks_like_row_numbers(column):
     )
 
 
-def _exclusion_reason(name, column, identifier_columns):
-    """Return why a column should not be a feature, or None to keep it."""
+def _excluded_role(name, column, identifier_columns):
+    """Return the EXCLUSION_REASONS key for a column, or None to keep it."""
     values = column.dropna()
     distinct = values.nunique()
     if str(name) in identifier_columns or has_identifier_name_hint(name):
-        return "Looks like an identifier."
+        return "identifier"
     if is_unnamed_column(name) and _has_unique_whole_numbers(column):
-        return "Looks like row numbers."
+        return "row_numbers"
     if distinct <= 1:
-        return "Empty or has only one value."
+        return "constant"
     if is_datetime_column(column, infer_dtype(column, skipna=True)):
-        return "Dates need separate preparation."
+        return "date"
     is_text = is_bool_dtype(column) or not is_numeric_dtype(column)
     if is_text and distinct > 20 and distinct / len(values) > 0.5:
-        return "Too many different text values."
+        return "free_text"
     return None
 
 
@@ -195,9 +204,13 @@ def prepare_training_data(
     for name in data.columns:
         if name == target_column:
             continue
-        reason = _exclusion_reason(name, data[name], identifiers)
-        if reason:
-            excluded.append({"column_name": str(name), "reason": reason})
+        role = _excluded_role(name, data[name], identifiers)
+        if role:
+            excluded.append({
+                "column_name": str(name),
+                "role": role,
+                "reason": EXCLUSION_REASONS[role],
+            })
         else:
             used.append(name)
             # Check every row: leaving out unlabelled rows would create gaps.
@@ -207,6 +220,11 @@ def prepare_training_data(
                 )
     if not used:
         raise ValueError("Cannot train: no usable feature columns.")
+    # train_test_split rounds the number of test rows up in the same way.
+    if math.ceil(len(data) * TEST_SIZE) < 30:
+        warnings.append("Fewer than 30 test rows, so scores may change a lot.")
+    if data.duplicated().any():
+        warnings.append("Duplicate rows can make scores look better than they are.")
 
     features, numeric, categorical = _prepare_features(data[used])
     return {
@@ -264,10 +282,6 @@ def train_baseline_model(
     baseline = _scores(task_type, y_test, dummy.predict(x_test))
 
     warnings = list(prepared["warnings"])
-    if len(y_test) < 30:
-        warnings.append("Fewer than 30 test rows, so scores may change a lot.")
-    if data.duplicated().any():
-        warnings.append("Duplicate rows can make scores look better than they are.")
     if metrics[main_score] <= baseline[main_score]:
         warnings.append("The model is no better than simple guessing.")
     if metrics[main_score] >= 0.999:

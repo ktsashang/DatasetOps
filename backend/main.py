@@ -24,6 +24,7 @@ from services.duplicate_handler import (
 from services.target_analyzer import analyze_target
 from services.model_trainer import train_baseline_model
 from services.model_comparer import compare_models
+from services.training_planner import plan_training
 from services.predictor import (
     ModelNotFoundError,
     predict_rows,
@@ -280,6 +281,34 @@ async def analyze_uploaded_dataset_target(
         "message": "Target analysis completed.",
         "filename": parsed_upload.filename,
         "target_analysis": target_analysis,
+    }
+
+
+@app.post("/datasets/plan", tags=["Datasets"])
+async def plan_uploaded_dataset_training(
+    file: UploadFile = File(...),
+    target_column: str = Form(...),
+    task_type: TaskType | None = Form(default=None),
+):
+    try:
+        parsed_upload = await read_csv_upload(file)
+    except CSVServiceError as error:
+        raise csv_http_error(error) from error
+
+    try:
+        plan = await run_in_threadpool(
+            plan_training,
+            parsed_upload.dataframe,
+            target_column,
+            task_type,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        "message": "Training plan created.",
+        "filename": parsed_upload.filename,
+        "plan": plan,
     }
 
 

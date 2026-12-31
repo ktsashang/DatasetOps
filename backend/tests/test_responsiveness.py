@@ -18,6 +18,7 @@ client = TestClient(main.app)
     ("predict", "predict_rows", {"model_id": "x"}),
     ("profile-columns", "profile_columns", {}),
     ("preview", "summarize_dataset", {}),
+    ("plan", "plan_training", {"target_column": "b"}),
 ])
 def test_slow_work_runs_outside_the_event_loop(monkeypatch, path, function, fields):
     on_event_loop = []

@@ -6,3 +6,25 @@ __pycache__/
 *.csv
 !backend/sample_*.csv
 backend/models/
+# Python build files
+*.py[cod]
+build/
+dist/
+*.egg-info/
+
+# IDE settings
+.idea/
+
+# Logs
+*.log
+
+# Coverage reports
+.coverage
+htmlcov/
+
+# Temporary files
+*.tmp
+*.bak
+
+# Environment example exception
+!.env.example

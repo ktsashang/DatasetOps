@@ -43,9 +43,13 @@ def _candidates(task_type):
     }
 
 
-def compare_models(df: pd.DataFrame, target_column: str) -> dict:
+def compare_models(
+    df: pd.DataFrame,
+    target_column: str,
+    task_type: str | None = None,
+) -> dict:
     """Choose a model by cross-validation on training rows only."""
-    prepared = prepare_training_data(df, target_column)
+    prepared = prepare_training_data(df, target_column, task_type)
     task_type = prepared["task_type"]
     numeric, categorical = prepared["numeric"], prepared["categorical"]
     x_train, x_test, y_train, y_test = split_data(prepared)
@@ -86,7 +90,7 @@ def compare_models(df: pd.DataFrame, target_column: str) -> dict:
 
     metrics = test_scores(best)
 
-    warnings = []
+    warnings = list(prepared["warnings"])
     if best == "simple_guess":
         warnings.append("No model was better than simple guessing.")
     if len(y_test) < 30:

@@ -38,9 +38,21 @@ A column needs identifier review if the quality analyzer flags it **or** its
 name looks like an ID. The name check also catches repeated IDs, so identifiers
 are never automatically filled.
 
-## Command verification
+Training leaves out columns that look like identifiers, and columns of row
+numbers whose header is blank. Other columns of consecutive whole numbers are
+used, but with a warning. The web page at
+[http://127.0.0.1:8000/app](http://127.0.0.1:8000/app) lists every column left
+out.
 
-The Python 3.12 environment, dependency installation, test, and API commands
-were checked on macOS. Requirements were installed in a temporary environment
-outside the project, and the API's `/docs` page returned HTTP 200. No listed
-commands were left untested.
+## Choosing the kind of answer
+
+Training detects whether the target is a category or a number. To correct it,
+send `task_type` as `classification` or `regression` to `train-baseline`,
+`compare-models` or `save-model`, or use "Kind of answer" on the web page.
+
+## Blank values
+
+Empty cells and words such as `NA` and `null` are read as blank. The word
+`None` is kept as a category in text columns, and read as blank in number,
+true/false and date columns.
+

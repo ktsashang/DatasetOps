@@ -2,7 +2,12 @@
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import infer_dtype, is_bool_dtype, is_numeric_dtype
+from pandas.api.types import (
+    infer_dtype,
+    is_bool_dtype,
+    is_integer_dtype,
+    is_numeric_dtype,
+)
 from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.impute import SimpleImputer
@@ -19,29 +24,33 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from services.cleaning_recommender import _is_datetime_column
-from services.data_type_utils import is_complex_column
-from services.quality_analyzer import (
-    _has_identifier_name_hint,
-    analyze_dataset_quality,
+from services.data_type_utils import is_complex_column, is_datetime_column
+from services.identifier_utils import (
+    has_identifier_name_hint,
+    is_consecutive_integers,
+    is_unnamed_column,
 )
+from services.quality_analyzer import analyze_dataset_quality
 from services.target_analyzer import analyze_target
 
 MIN_LABELLED_ROWS = 50
 MIN_ROWS_PER_CLASS = 5
 TEST_SIZE = 0.2
 RANDOM_SEED = 42
+TASK_TYPES = ("classification", "regression")
 
 
 def _exclusion_reason(name, column, identifier_columns):
     """Return why a column should not be a feature, or None to keep it."""
     values = column.dropna()
     distinct = values.nunique()
-    if str(name) in identifier_columns or _has_identifier_name_hint(name):
+    if str(name) in identifier_columns or has_identifier_name_hint(name):
         return "Looks like an identifier."
+    if is_unnamed_column(name) and is_integer_dtype(column) and column.is_unique:
+        return "Looks like row numbers."
     if distinct <= 1:
         return "Empty or has only one value."
-    if _is_datetime_column(column, infer_dtype(column, skipna=True)):
+    if is_datetime_column(column, infer_dtype(column, skipna=True)):
         return "Dates need separate preparation."
     is_text = is_bool_dtype(column) or not is_numeric_dtype(column)
     if is_text and distinct > 20 and distinct / len(values) > 0.5:
@@ -102,7 +111,36 @@ def _scores(task_type, actual, predicted):
     return {name: round(float(value), 4) for name, value in scores.items()}
 
 
-def prepare_training_data(df: pd.DataFrame, target_column: str) -> dict:
+def _choose_task_type(df, target_column, requested):
+    """Use the requested task type when the target allows it, else detect it."""
+    detected = analyze_target(df, target_column)["task_type"]
+    if requested is None or detected == "unusable":
+        if detected not in TASK_TYPES:
+            raise ValueError(f"Cannot train: the target type is {detected}.")
+        return detected
+    if requested not in TASK_TYPES:
+        raise ValueError(f"task_type must be one of: {', '.join(TASK_TYPES)}.")
+    target = df[target_column]
+    if requested == "regression" and (
+        is_bool_dtype(target) or not is_numeric_dtype(target)
+    ):
+        raise ValueError("Cannot train: regression needs a target with only numbers.")
+    return requested
+
+
+def _class_labels(target):
+    """Return text labels. A blank cell turns 1 into 1.0, so undo that here."""
+    if is_numeric_dtype(target) and not is_bool_dtype(target):
+        if all(float(value).is_integer() for value in target):
+            return target.map(lambda value: str(int(value)))
+    return target.astype(str)
+
+
+def prepare_training_data(
+    df: pd.DataFrame,
+    target_column: str,
+    task_type: str | None = None,
+) -> dict:
     """Check the data and choose features. Nothing is filled or fitted here."""
     complex_columns = [
         str(column_name)
@@ -116,9 +154,7 @@ def prepare_training_data(df: pd.DataFrame, target_column: str) -> dict:
         )
     if df.columns.duplicated().any():
         raise ValueError("Column names must be unique.")
-    task_type = analyze_target(df, target_column)["task_type"]
-    if task_type not in ("classification", "regression"):
-        raise ValueError(f"Cannot train: the target type is {task_type}.")
+    task_type = _choose_task_type(df, target_column, task_type)
 
     data = df[df[target_column].notna()]
     if len(data) < MIN_LABELLED_ROWS:
@@ -127,7 +163,7 @@ def prepare_training_data(df: pd.DataFrame, target_column: str) -> dict:
         )
 
     if task_type == "classification":
-        target = data[target_column].astype(str)
+        target = _class_labels(data[target_column])
         if target.value_counts().min() < MIN_ROWS_PER_CLASS:
             raise ValueError(
                 f"Cannot train: every class needs at least {MIN_ROWS_PER_CLASS} rows."
@@ -138,7 +174,7 @@ def prepare_training_data(df: pd.DataFrame, target_column: str) -> dict:
             raise ValueError("Cannot train: the target contains infinite values.")
 
     identifiers = analyze_dataset_quality(data)["identifier_columns"]
-    used, excluded = [], []
+    used, excluded, warnings = [], [], []
     for name in data.columns:
         if name == target_column:
             continue
@@ -147,6 +183,11 @@ def prepare_training_data(df: pd.DataFrame, target_column: str) -> dict:
             excluded.append({"column_name": str(name), "reason": reason})
         else:
             used.append(name)
+            # Check every row: leaving out unlabelled rows would create gaps.
+            if is_consecutive_integers(df[name].dropna().tolist()):
+                warnings.append(
+                    f"{name}: looks like row numbers. Remove it if it is not a real measurement."
+                )
     if not used:
         raise ValueError("Cannot train: no usable feature columns.")
 
@@ -160,6 +201,7 @@ def prepare_training_data(df: pd.DataFrame, target_column: str) -> dict:
         "categorical": categorical,
         "used": used,
         "excluded": excluded,
+        "warnings": warnings,
     }
 
 
@@ -175,9 +217,13 @@ def split_data(prepared: dict):
     )
 
 
-def train_baseline_model(df: pd.DataFrame, target_column: str) -> dict:
+def train_baseline_model(
+    df: pd.DataFrame,
+    target_column: str,
+    task_type: str | None = None,
+) -> dict:
     """Train on 80% of labelled rows and score on the other 20%."""
-    prepared = prepare_training_data(df, target_column)
+    prepared = prepare_training_data(df, target_column, task_type)
     task_type, data = prepared["task_type"], prepared["data"]
     numeric, categorical = prepared["numeric"], prepared["categorical"]
     used, excluded = prepared["used"], prepared["excluded"]
@@ -200,7 +246,7 @@ def train_baseline_model(df: pd.DataFrame, target_column: str) -> dict:
     dummy.fit(x_train, y_train)
     baseline = _scores(task_type, y_test, dummy.predict(x_test))
 
-    warnings = []
+    warnings = list(prepared["warnings"])
     if len(y_test) < 30:
         warnings.append("Fewer than 30 test rows, so scores may change a lot.")
     if data.duplicated().any():

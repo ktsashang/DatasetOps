@@ -1,6 +1,5 @@
 """Recommend reviewable treatments for missing dataset values."""
 
-import re
 from numbers import Real
 from typing import Any
 
@@ -8,7 +7,6 @@ import pandas as pd
 from pandas.api.types import (
     infer_dtype,
     is_bool_dtype,
-    is_datetime64_any_dtype,
     is_numeric_dtype,
 )
 
@@ -16,32 +14,7 @@ from services.quality_analyzer import (
     _has_identifier_name_hint,
     analyze_dataset_quality,
 )
-from services.data_type_utils import is_complex_column
-
-
-DATE_TEXT = re.compile(
-    r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{1,2}[ -][A-Za-z]{3,9}[ -]\d{4}"
-    r"|[A-Za-z]{3,9} \d{1,2},? \d{4}|\d{1,2}:\d{2}(:\d{2})?)"
-    r"([ T].*)?"
-)
-
-
-def _is_datetime_column(column: pd.Series, inferred_type: str) -> bool:
-    """Return whether a column contains native datetimes or only date strings."""
-    if is_datetime64_any_dtype(column.dtype) or inferred_type in {
-        "date",
-        "datetime",
-    }:
-        return True
-
-    if inferred_type not in {"string", "unicode"}:
-        return False
-
-    text = column.dropna().astype(str).str.strip()
-    if text.empty or not text.map(lambda value: bool(DATE_TEXT.fullmatch(value))).all():
-        return False
-    parsed = pd.to_datetime(text, errors="coerce", format="mixed", utc=True)
-    return bool(parsed.notna().all())
+from services.data_type_utils import is_complex_column, is_datetime_column
 
 
 def _recommendation(
@@ -157,7 +130,7 @@ def recommend_missing_value_treatment(
                 "exceeding the configured threshold; investigate before "
                 "choosing a treatment."
             )
-        elif _is_datetime_column(column, inferred_type) or inferred_type.startswith(
+        elif is_datetime_column(column, inferred_type) or inferred_type.startswith(
             "mixed"
         ):
             action = "review"

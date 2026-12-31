@@ -20,14 +20,25 @@ class ModelNotFoundError(ValueError):
     """Raised when there is no saved model with the given ID."""
 
 
-def save_best_model(df: pd.DataFrame, target_column: str) -> dict:
+def _unused_name(name: str, taken) -> str:
+    """Return a column name that will not replace one of the user's columns."""
+    while name in taken:
+        name = f"model_{name}"
+    return name
+
+
+def save_best_model(
+    df: pd.DataFrame,
+    target_column: str,
+    task_type: str | None = None,
+) -> dict:
     """Compare models, refit the winner on all labelled rows and save it."""
-    comparison = compare_models(df, target_column)
+    comparison = compare_models(df, target_column, task_type)
     best = comparison["best_model"]
     if best == "simple_guess":
         raise ValueError("Not saved: no model was better than simple guessing.")
 
-    prepared = prepare_training_data(df, target_column)
+    prepared = prepare_training_data(df, target_column, task_type)
     features = prepared["features"]
     pipeline = _build_pipeline(
         _candidates(prepared["task_type"])[best],
@@ -57,6 +68,8 @@ def save_best_model(df: pd.DataFrame, target_column: str) -> dict:
     return {
         "model_id": model_id,
         "model": best,
+        "task_type": prepared["task_type"],
+        "excluded_columns": prepared["excluded"],
         "required_columns": [str(name) for name in features.columns],
         "test_metrics": comparison["test_metrics"],
         "warnings": comparison["warnings"],
@@ -79,6 +92,8 @@ def _load(model_id: str) -> dict:
 def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
     """Return one prediction per row without changing the input."""
     saved = _load(model_id)
+    if df.columns.duplicated().any():
+        raise ValueError("Column names must be unique.")
     missing = [str(name) for name in saved["features"] if name not in df.columns]
     if missing:
         raise ValueError(f"Missing required columns: {', '.join(missing)}.")
@@ -116,9 +131,16 @@ def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
         confidence = [None] * len(answers)
 
     output = df.copy()
-    output[f"predicted_{saved['target_column']}"] = answers
+    new_columns = {f"predicted_{saved['target_column']}": answers}
     if saved["task_type"] == "classification":
-        output["confidence"] = confidence
+        new_columns["confidence"] = confidence
+    for name, values in new_columns.items():
+        free_name = _unused_name(name, output.columns)
+        if free_name != name:
+            warnings.append(
+                f"Your file already has a {name} column, so the new one is named {free_name}."
+            )
+        output[free_name] = values
 
     return {
         "model": saved["model"],

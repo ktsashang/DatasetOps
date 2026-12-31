@@ -1,3 +1,5 @@
+from io import StringIO
+
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -98,3 +100,38 @@ def test_api_error_codes(model_id):
     assert post("save-model", make_data(), target_column="nope").status_code == 400
     assert post("predict", new_rows(), model_id="0" * 32).status_code == 404
     assert post("predict", new_rows()[["age"]], model_id=model_id).status_code == 400
+
+
+def test_user_columns_are_never_overwritten():
+    df = make_data().rename(columns={"monthly_spend": "confidence"})
+    model_id = predictor.save_best_model(df, "churn")["model_id"]
+    rows = df.head(5).drop(columns="churn").assign(predicted_churn="mine")
+
+    result = predictor.predict_rows(model_id, rows)
+
+    output = pd.read_csv(StringIO(result["predictions_csv"]))
+    assert output["confidence"].tolist() == rows["confidence"].tolist()
+    assert output["predicted_churn"].tolist() == ["mine"] * 5
+    assert output["model_confidence"].between(0, 1).all()
+    assert "model_predicted_churn" in output
+    assert sum("already has" in text for text in result["warnings"]) == 2
+
+
+def test_repeated_column_names_are_refused(model_id):
+    rows = new_rows()
+    rows = pd.concat([rows, rows[["age"]]], axis=1)
+
+    with pytest.raises(ValueError, match="unique"):
+        predictor.predict_rows(model_id, rows)
+
+
+def test_api_accepts_and_checks_the_task_type():
+    df = make_data(240).drop(columns="churn")
+    df["zone"] = (df["monthly_spend"] // 210).astype(int)
+
+    saved = post("save-model", df, target_column="zone", task_type="classification")
+
+    assert saved.status_code == 200
+    assert saved.json()["saved_model"]["task_type"] == "classification"
+    assert saved.json()["saved_model"]["excluded_columns"][0]["column_name"] == "customer_id"
+    assert post("save-model", df, target_column="zone", task_type="x").status_code == 422

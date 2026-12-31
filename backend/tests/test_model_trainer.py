@@ -149,3 +149,65 @@ def test_endpoint_returns_scores():
 
 def test_endpoint_unknown_target_returns_400():
     assert post(make_data(), "nope").status_code == 400
+
+
+def test_row_numbers_with_a_blank_header_are_excluded():
+    df = make_data()
+    df.insert(0, "Unnamed: 0", range(len(df)))
+    sampled = df.sample(80, random_state=0)
+
+    for data in (df, sampled):
+        excluded = train_baseline_model(data, "churn")["excluded_columns"]
+        assert "Unnamed: 0" in [item["column_name"] for item in excluded]
+
+
+def test_named_row_numbers_are_used_with_a_warning():
+    df = make_data()
+    df["position"] = range(len(df))
+    df["churn"] = df["churn"].astype(float)
+    df.loc[5, "churn"] = np.nan
+
+    result = train_baseline_model(df, "churn")
+
+    assert "position" in result["features_used"]
+    assert any(text.startswith("position:") for text in result["warnings"])
+
+
+def test_measurement_with_an_id_like_word_is_used():
+    df = make_data().rename(columns={"monthly_spend": "token_count"})
+
+    assert "token_count" in train_baseline_model(df, "churn")["features_used"]
+
+
+def test_blank_target_does_not_change_label_names():
+    df = make_data()
+    df["churn"] = df["churn"].astype(float)
+    df.loc[0, "churn"] = np.nan
+
+    assert set(prepare_training_data(df, "churn")["target"]) == {"0", "1"}
+
+
+def test_task_type_can_be_corrected():
+    df = make_data(240)
+    df["zone"] = [number % 12 for number in range(240)]
+    df["rating"] = [number % 5 + 1 for number in range(240)]
+
+    assert prepare_training_data(df, "zone")["task_type"] == "regression"
+    assert prepare_training_data(df, "zone", "classification")["task_type"] == "classification"
+    assert prepare_training_data(df, "rating")["task_type"] == "classification"
+    assert prepare_training_data(df, "rating", "regression")["task_type"] == "regression"
+
+
+@pytest.mark.parametrize("target, task_type, message", [
+    ("city", "regression", "only numbers"),
+    ("monthly_spend", "classification", "every class"),
+    ("churn", "guess", "must be one of"),
+])
+def test_unsuitable_task_type_is_refused(target, task_type, message):
+    with pytest.raises(ValueError, match=message):
+        prepare_training_data(make_data(), target, task_type)
+
+
+def test_constant_target_is_refused_even_with_a_task_type():
+    with pytest.raises(ValueError, match="unusable"):
+        prepare_training_data(make_data().assign(churn=1), "churn", "regression")

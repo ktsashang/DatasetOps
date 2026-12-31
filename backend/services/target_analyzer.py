@@ -12,8 +12,7 @@ from pandas.api.types import (
     is_string_dtype,
 )
 
-from services.cleaning_recommender import _is_datetime_column
-from services.data_type_utils import is_complex_column
+from services.data_type_utils import is_complex_column, is_datetime_column
 
 
 def analyze_target(
@@ -56,7 +55,7 @@ def analyze_target(
         task_type = "classification"
     elif is_bool_dtype(target.dtype) or kind == "boolean":
         task_type = "classification"
-    elif _is_datetime_column(target, kind):
+    elif is_datetime_column(target, kind):
         task_type = "unclear"
     elif is_numeric_dtype(target.dtype):
         whole_number_target = is_integer_dtype(target.dtype) or (

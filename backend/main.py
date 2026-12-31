@@ -1,7 +1,6 @@
 from pathlib import Path
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
-import json
 from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -12,6 +11,7 @@ from services.csv_service import (
     read_csv_upload,
 )
 from services.column_profiler import profile_columns
+from services.dataset_summary import summarize_dataset
 from services.advanced_quality_analyzer import analyze_advanced_quality
 from services.cleaning_executor import apply_approved_cleaning
 from services.cleaning_recommender import recommend_missing_value_treatment
@@ -70,46 +70,15 @@ async def preview_dataset(file: UploadFile = File(...)):
     except CSVServiceError as error:
         raise csv_http_error(error) from error
 
-    df = parsed_upload.dataframe
-    file_size_bytes = parsed_upload.file_size_bytes
+    summary = await run_in_threadpool(summarize_dataset, parsed_upload.dataframe)
 
-    # 4. Calculate missing values
-    missing_values = df.isnull().sum()
-
-    # 5. Generate column-level information
-    column_profiles = []
-
-    for column in df.columns:
-        missing_count = int(missing_values[column])
-
-        column_profiles.append({
-            "column_name": str(column),
-            "data_type": str(df[column].dtype),
-            "missing_values": missing_count,
-            "missing_percentage": round(
-                (missing_count / len(df)) * 100, 2
-            ),
-            "unique_values": int(df[column].nunique())
-        })
-
-    # 6. Generate preview
-    preview = json.loads(
-        df.head(5).to_json(orient="records")
-    )
-
-    # 7. Return dataset report
     return {
         "message": "Dataset uploaded and profiled successfully.",
         "dataset": {
             "filename": parsed_upload.filename,
-            "file_size_bytes": file_size_bytes,
-            "total_rows": len(df),
-            "total_columns": len(df.columns),
-            "duplicate_rows": int(df.duplicated().sum()),
-            "total_missing_values": int(missing_values.sum()),
-            "columns": column_profiles,
-            "preview": preview
-        }
+            "file_size_bytes": parsed_upload.file_size_bytes,
+            **summary,
+        },
     }
 
 
@@ -170,7 +139,7 @@ async def remove_uploaded_dataset_duplicates(
         "message": "Approved duplicate rows removed successfully.",
         "filename": parsed_upload.filename,
         "removed_count": removed_count,
-        "cleaned_csv": cleaned_df.to_csv(index=False),
+        "cleaned_csv": await run_in_threadpool(cleaned_df.to_csv, index=False),
     }
 
 
@@ -284,7 +253,7 @@ async def apply_uploaded_dataset_cleaning(
         "message": "Approved cleaning operations applied successfully.",
         "filename": parsed_upload.filename,
         "changes": changes,
-        "cleaned_csv": cleaned_df.to_csv(index=False),
+        "cleaned_csv": await run_in_threadpool(cleaned_df.to_csv, index=False),
     }
 
 
@@ -415,7 +384,11 @@ async def predict_uploaded_dataset(
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
-    return {"message": "Predictions created.", "result": result}
+    # A large file gives many predictions, so the JSON is built in a thread too.
+    return await run_in_threadpool(
+        JSONResponse,
+        {"message": "Predictions created.", "result": result},
+    )
 
 
 @app.get("/app", include_in_schema=False)

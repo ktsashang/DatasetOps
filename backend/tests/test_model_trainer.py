@@ -211,3 +211,26 @@ def test_unsuitable_task_type_is_refused(target, task_type, message):
 def test_constant_target_is_refused_even_with_a_task_type():
     with pytest.raises(ValueError, match="unusable"):
         prepare_training_data(make_data().assign(churn=1), "churn", "regression")
+
+
+def test_blank_cells_do_not_hide_row_numbers():
+    df = make_data()
+    df["Unnamed: 0"] = np.arange(100.0)
+    df["position"] = np.arange(100.0)
+    df.loc[[0, 40], ["Unnamed: 0", "position"]] = np.nan
+
+    result = train_baseline_model(df, "churn")
+
+    assert "Unnamed: 0" not in result["features_used"]
+    assert any(text.startswith("position:") for text in result["warnings"])
+
+
+def test_measurements_are_not_mistaken_for_row_numbers():
+    df = make_data()
+    df["Unnamed: 5"] = np.arange(100) / 8
+    df["distance"] = np.arange(100) * 7
+
+    result = train_baseline_model(df, "churn")
+
+    assert {"Unnamed: 5", "distance"} <= set(result["features_used"])
+    assert not any("row numbers" in text for text in result["warnings"])

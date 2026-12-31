@@ -5,7 +5,6 @@ import pandas as pd
 from pandas.api.types import (
     infer_dtype,
     is_bool_dtype,
-    is_integer_dtype,
     is_numeric_dtype,
 )
 from sklearn.compose import ColumnTransformer
@@ -27,7 +26,6 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from services.data_type_utils import is_complex_column, is_datetime_column
 from services.identifier_utils import (
     has_identifier_name_hint,
-    is_consecutive_integers,
     is_unnamed_column,
 )
 from services.quality_analyzer import analyze_dataset_quality
@@ -40,13 +38,32 @@ RANDOM_SEED = 42
 TASK_TYPES = ("classification", "regression")
 
 
+def _has_unique_whole_numbers(column):
+    """Ignore blanks: one blank cell makes Pandas store whole numbers as floats."""
+    values = column.dropna()
+    if values.empty or is_bool_dtype(values) or not is_numeric_dtype(values):
+        return False
+    return values.is_unique and all(float(value).is_integer() for value in values)
+
+
+def _looks_like_row_numbers(column):
+    """Return whether the column counts up row by row, allowing for blank cells."""
+    values = column.dropna()
+    if len(values) < 3 or len(values) < len(column) / 2:
+        return False
+    return (
+        _has_unique_whole_numbers(column)
+        and values.max() - values.min() < len(column)
+    )
+
+
 def _exclusion_reason(name, column, identifier_columns):
     """Return why a column should not be a feature, or None to keep it."""
     values = column.dropna()
     distinct = values.nunique()
     if str(name) in identifier_columns or has_identifier_name_hint(name):
         return "Looks like an identifier."
-    if is_unnamed_column(name) and is_integer_dtype(column) and column.is_unique:
+    if is_unnamed_column(name) and _has_unique_whole_numbers(column):
         return "Looks like row numbers."
     if distinct <= 1:
         return "Empty or has only one value."
@@ -184,7 +201,7 @@ def prepare_training_data(
         else:
             used.append(name)
             # Check every row: leaving out unlabelled rows would create gaps.
-            if is_consecutive_integers(df[name].dropna().tolist()):
+            if _looks_like_row_numbers(df[name]):
                 warnings.append(
                     f"{name}: looks like row numbers. Remove it if it is not a real measurement."
                 )

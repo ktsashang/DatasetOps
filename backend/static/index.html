@@ -88,8 +88,9 @@ async function showPlan() {
     const plan = (await send("plan", $("train").files[0], trainFields())).plan;
     if (run !== planRun) return;
     say("planMsg", [`Plan: ${plan.task_type}. ${plan.task_reason}`, plan.score_reason, plan.model_note, ...plan.warnings].join("\n"));
-    table("planColumns", ["Column", "Role", "Blanks", "What happens"], plan.columns.map(c =>
-      [c.column_name, c.role.replaceAll("_", " "), c.missing_count, c.used ? c.steps.join(" ") : c.role === "target" ? c.reason : "Not used. " + c.reason]));
+    table("planColumns", ["Column", "Role", "Blanks", "What happens", "Needs review"], plan.columns.map(c =>
+      [c.column_name, c.role.replaceAll("_", " "), c.missing_count, c.used ? c.steps.join(" ") : c.role === "target" ? c.reason : "Not used. " + c.reason,
+        c.needs_review ? "Yes. " + c.review_reason : "No"]));
     table("planModels", ["Order", "Model", "Why"], plan.models.map(m => [m.rank, m.model.replaceAll("_", " "), m.reason]));
   } catch (error) { if (run === planRun) say("planMsg", error.message, true); }
 }

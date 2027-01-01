@@ -47,35 +47,22 @@ def _preparation_steps(numeric: list, categorical: list) -> dict[Any, list[str]]
     }
 
 
-def _plan_columns(df: pd.DataFrame, target_column: str, prepared: dict) -> list[dict]:
-    """Return the role of every column, in file order."""
-    excluded = {item["column_name"]: item for item in prepared["excluded"]}
+def _plan_columns(df: pd.DataFrame, prepared: dict) -> list[dict]:
+    """Return what select_features decided for every column, in file order."""
     steps = _preparation_steps(prepared["numeric"], prepared["categorical"])
-    numeric = set(prepared["numeric"])
-
-    columns = []
-    for name in df.columns:
-        if name == target_column:
-            role, reason = "target", "This is the column to predict."
-        elif name in prepared["messy_numbers"]:
-            role, reason = "number", "Almost every value is a number."
-        elif name in prepared["codes"]:
-            role, reason = "category", "A postal code is a label, not an amount."
-        elif name in steps and name in numeric:
-            role, reason = "number", "Contains only numbers."
-        elif name in steps:
-            role, reason = "category", "Contains text or true/false values."
-        else:
-            role, reason = excluded[str(name)]["role"], excluded[str(name)]["reason"]
-        columns.append({
-            "column_name": str(name),
-            "role": role,
-            "used": name in steps,
-            "reason": reason,
-            "missing_count": int(df[name].isna().sum()),
-            "steps": steps.get(name, []),
-        })
-    return columns
+    return [
+        {
+            "column_name": str(decision["column_name"]),
+            "role": decision["role"],
+            "used": decision["used"],
+            "reason": decision["reason"],
+            "needs_review": decision["needs_review"],
+            "review_reason": decision["review_reason"],
+            "missing_count": int(df[decision["column_name"]].isna().sum()),
+            "steps": steps.get(decision["column_name"], []),
+        }
+        for decision in prepared["columns"]
+    ]
 
 
 def _explain_task(target: pd.Series, task_type: str, was_chosen: bool) -> str:
@@ -158,7 +145,7 @@ def plan_training(
         ),
         "labelled_rows": labelled_rows,
         "model_inputs": inputs,
-        "columns": _plan_columns(df, target_column, prepared),
+        "columns": _plan_columns(df, prepared),
         "models": _rank_models(chosen_type, rows, inputs),
         "model_note": (
             "The order is a starting guess. Training compares all of these "

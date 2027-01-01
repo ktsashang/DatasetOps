@@ -43,11 +43,31 @@ name looks like an ID, an account number or a phone number. The name check also
 catches repeated IDs, so identifiers are never automatically filled. Names that
 ask a question, such as `has_id`, are ordinary columns.
 
-Training leaves out columns that look like identifiers, and columns of row
-numbers whose header is blank. Other columns of consecutive whole numbers are
-used, but with a warning. The web page at
-[http://127.0.0.1:8000/app](http://127.0.0.1:8000/app) lists every column left
-out.
+Training, model comparison, saving and the training plan all choose columns with
+the same function, `select_features()`. It leaves out:
+
+- Columns whose name looks like an identifier, even if the values repeat.
+- Columns where almost every value is a different UUID, whatever their name is.
+- Columns of row numbers whose header is blank.
+- Empty or constant columns, dates, and text with too many different values. If
+  the text values are codes such as `AB101`, the reason says so, even when a few
+  codes repeat.
+
+An identifier name is ignored when the column has only one or two different
+values, because a column such as `id_verified` cannot tell rows apart. A column
+with one value is still left out as constant.
+
+Some columns are used but need a person to check them. Each one gets a single
+warning that suggests when to remove it:
+
+- Consecutive whole numbers in any order, which may be row numbers. All rows are
+  checked, including rows without a target, and a few blank cells are allowed.
+- UUIDs that repeat, and short lists of codes that never repeat.
+
+Many different values, or a name such as `token_count`, are not enough for a
+warning. The plan has `needs_review` and `review_reason` for every column, and
+the web page at [http://127.0.0.1:8000/app](http://127.0.0.1:8000/app) shows
+them. Columns left out show the reason instead.
 
 Postal codes such as `zip_code` are used as categories, because they are labels
 and not amounts.

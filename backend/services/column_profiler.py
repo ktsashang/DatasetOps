@@ -66,24 +66,34 @@ def _uuid_pattern_detected(values: list[Any]) -> bool:
     )
 
 
-def _code_pattern_detected(values: list[Any]) -> bool:
-    """Check for a consistent alphabetic-prefix and numeric-suffix pattern."""
+def _code_suffixes(values: list[Any]) -> list[int] | None:
+    """Return the numbers of codes such as AB101, or None for other values.
+
+    Every value must be text with the same letters and the same separator.
+    """
     if len(values) < 3 or not all(isinstance(value, str) for value in values):
-        return False
+        return None
 
     matches = [_CODE_PATTERN.fullmatch(value) for value in values]
     if any(match is None for match in matches):
-        return False
+        return None
 
     parsed = [(match.group(1).lower(), match.group(2), int(match.group(3)))
               for match in matches if match is not None]
-    prefixes_and_separators = {(prefix, separator) for prefix, separator, _ in parsed}
-    suffixes = [suffix for _, _, suffix in parsed]
+    if len({(prefix, separator) for prefix, separator, _ in parsed}) != 1:
+        return None
+    return [suffix for _, _, suffix in parsed]
 
-    return (
-        len(prefixes_and_separators) == 1
-        and len(set(suffixes)) == len(suffixes)
-    )
+
+def matches_code_format(values: list[Any]) -> bool:
+    """Return whether all values are codes such as AB101, even if some repeat."""
+    return _code_suffixes(values) is not None
+
+
+def _code_pattern_detected(values: list[Any]) -> bool:
+    """Check for codes that never repeat, as evidence of an identifier."""
+    suffixes = _code_suffixes(values)
+    return suffixes is not None and len(set(suffixes)) == len(suffixes)
 
 
 def _identifier_assessment(
@@ -164,6 +174,16 @@ def _identifier_assessment(
         "reasons": reasons,
         "needs_human_review": status in {"likely", "possible"},
     }
+
+
+def assess_identifier(column_name: object, column: pd.Series) -> dict[str, Any]:
+    """Return the identifier assessment that profile_columns gives one column.
+
+    Pass None as the name to judge the column by its values alone.
+    """
+    return _identifier_assessment(
+        column_name, column.dropna().tolist(), _count_unique(column)
+    )
 
 
 def profile_columns(

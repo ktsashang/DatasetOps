@@ -2,7 +2,9 @@ import json
 from datetime import datetime
 
 import pandas as pd
+import pytest
 
+from services import column_profiler
 from services.column_profiler import profile_columns
 
 
@@ -233,3 +235,47 @@ def test_values_that_cannot_be_hashed_do_not_crash():
     df = pd.DataFrame({"tags": [["a"], ["b"], ["a"]]})
 
     assert profile_columns(df)[0]["unique_count"] == 2
+
+
+@pytest.mark.parametrize("values, expected", [
+    (["AB101", "AB102", "AB103"], True),
+    (["AB101", "AB101", "AB102"], True),
+    (["x-1", "x-2", "x-2"], True),
+    (["AB101", "CD102", "AB103"], False),
+    (["AB101", "AB-102", "AB103"], False),
+    (["AB101", "hello", "AB103"], False),
+    (["AB101", 102, "AB103"], False),
+    (["AB101", "AB102"], False),
+])
+def test_code_format_is_recognized_even_when_codes_repeat(values, expected):
+    assert column_profiler.matches_code_format(values) is expected
+
+
+def test_repeated_codes_keep_their_profiler_status():
+    codes = [f"AB{number}" for number in range(101, 121)]
+    codes[1] = codes[0]
+
+    identifier = _identifier(profile_columns(pd.DataFrame({"reference": codes}))[0])
+
+    assert identifier["status"] == "not_enough_evidence"
+    assert not any("code pattern" in reason for reason in identifier["reasons"])
+
+
+@pytest.mark.parametrize("name, values", [
+    ("customer_id", [1, 2, 3]), ("customer_id", [1, 1, 2]), ("reference", ["AB1", "AB2", "AB3"]),
+    ("measure", [5, None, 6, 7]), ("city", ["Oslo", "Oslo", None]), ("empty", [None, None]),
+])
+def test_one_column_assessment_matches_the_profile(name, values):
+    df = pd.DataFrame({name: values})
+
+    assert column_profiler.assess_identifier(name, df[name]) == _identifier(profile_columns(df)[0])
+
+
+def test_profile_fields_are_unchanged():
+    profile = profile_columns(pd.DataFrame({"customer_id": [1, 2, 3]}))[0]
+
+    assert set(profile) == {
+        "column_name", "data_type", "non_null_count", "missing_count", "missing_percentage",
+        "unique_count", "uniqueness_ratio", "sample_values", "identifier",
+    }
+    assert set(profile["identifier"]) == {"status", "reasons", "needs_human_review"}

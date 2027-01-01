@@ -25,6 +25,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from services.column_profiler import assess_identifier, matches_code_format
 from services.data_type_utils import (
     is_complex_column,
     is_datetime_column,
@@ -36,7 +37,6 @@ from services.identifier_utils import (
     is_postal_code_name,
     is_unnamed_column,
 )
-from services.quality_analyzer import analyze_dataset_quality
 from services.target_analyzer import analyze_target
 
 MIN_LABELLED_ROWS = 50
@@ -55,6 +55,20 @@ EXCLUSION_REASONS = {
     "date": "Dates need separate preparation.",
     "free_text": "Too many different text values.",
 }
+UUID_REASON = "Looks like an identifier: almost every value is a different UUID."
+CODE_REASON = "Too many different text values. They look like codes, such as AB101."
+REVIEW_REASONS = {
+    "identifier": (
+        "The values look like identifiers. Remove the column if it only says which "
+        "person or thing a row belongs to."
+    ),
+    "row_numbers": "Looks like row numbers. Remove it if it is not a real measurement.",
+}
+
+
+def _is_number_column(column):
+    """Return whether training uses the column as a number, not a category."""
+    return is_numeric_dtype(column) and not is_bool_dtype(column)
 
 
 def _has_unique_whole_numbers(column):
@@ -76,23 +90,56 @@ def _looks_like_row_numbers(column):
     )
 
 
-def _excluded_role(name, column, identifier_columns):
-    """Return the EXCLUSION_REASONS key for a column, or None to keep it."""
+def _find_exclusion(name, column, assessment):
+    """Return the role and reason for leaving a column out, or None to keep it.
+
+    ``assessment`` is the profiler's opinion. The first rule that fits decides.
+    """
     values = column.dropna()
     distinct = values.nunique()
+    has_id_name = has_identifier_name_hint(name)
     # A yes/no column such as id_verified cannot tell rows apart.
-    if distinct > 2 and (str(name) in identifier_columns or has_identifier_name_hint(name)):
-        return "identifier"
+    if has_id_name and distinct > 2:
+        return "identifier", EXCLUSION_REASONS["identifier"]
+    # Without an identifier name, the profiler is only this certain about UUIDs.
+    if assessment["status"] == "likely" and not has_id_name:
+        return "identifier", UUID_REASON
+
+    role = None
     if is_unnamed_column(name) and _has_unique_whole_numbers(column):
-        return "row_numbers"
-    if distinct <= 1:
-        return "constant"
-    if is_datetime_column(column, infer_dtype(column, skipna=True)):
-        return "date"
-    is_text = is_bool_dtype(column) or not is_numeric_dtype(column)
-    if is_text and distinct > 20 and distinct / len(values) > 0.5:
-        return "free_text"
-    return None
+        role = "row_numbers"
+    elif distinct <= 1:
+        role = "constant"
+    elif is_datetime_column(column, infer_dtype(column, skipna=True)):
+        role = "date"
+    elif not _is_number_column(column) and distinct > 20 and distinct / len(values) > 0.5:
+        if matches_code_format(values.tolist()):
+            return "free_text", CODE_REASON
+        role = "free_text"
+    return (role, EXCLUSION_REASONS[role]) if role else None
+
+
+def _find_review_reason(all_rows, assessment):
+    """Return why a person should check a column that training uses, or None.
+
+    Blank cells leave gaps in row numbers. The profiler does not accept gaps, so
+    the row-number check adds its own evidence. Both lead to a single reason.
+    """
+    if not (assessment["needs_human_review"] or _looks_like_row_numbers(all_rows)):
+        return None
+    # The only number pattern that the profiler reports is consecutive numbers.
+    return REVIEW_REASONS["row_numbers" if _is_number_column(all_rows) else "identifier"]
+
+
+def _describe_feature(column, correction):
+    """Return the role of a column that training uses, and why it has that role."""
+    if correction == "messy_number":
+        return "number", "Almost every value is a number."
+    if correction == "code":
+        return "category", "A postal code is a label, not an amount."
+    if _is_number_column(column):
+        return "number", "Contains only numbers."
+    return "category", "Contains text or true/false values."
 
 
 def _correct_column_type(name, column):
@@ -123,7 +170,7 @@ def _prepare_features(features):
     numeric, categorical = [], []
     for name in features.columns:
         column = features[name]
-        if is_numeric_dtype(column) and not is_bool_dtype(column):
+        if _is_number_column(column):
             features[name] = column.astype("float64").replace(
                 [np.inf, -np.inf], np.nan
             )
@@ -241,6 +288,67 @@ def _find_copies(features, target, numeric):
     return copies
 
 
+def select_features(df: pd.DataFrame, target_column: str) -> dict:
+    """Decide which columns training uses. This is the only place that decides.
+
+    Column names must be unique. Returns the rows that have a target, with
+    corrected column types, as "data", one decision per column in file order as
+    "columns", and "warnings". Nothing is filled or fitted, and ``df`` is never
+    changed.
+    """
+    has_target = df[target_column].notna()
+    # A copy, because corrected columns replace the original ones below.
+    data = df[has_target].copy()
+    decisions, warnings = [], []
+    for name in df.columns:
+        decision = {
+            "column_name": name,
+            "role": "target",
+            "used": False,
+            "reason": "This is the column to predict.",
+            "needs_review": False,
+            "review_reason": None,
+            "correction": None,
+        }
+        decisions.append(decision)
+        if name == target_column:
+            continue
+
+        original = data[name]
+        column, correction = _correct_column_type(name, original)
+        if correction:
+            data[name] = column
+        # Check every row: leaving out unlabelled rows would create gaps.
+        all_rows = read_amounts(df[name]) if correction == "messy_number" else df[name]
+        # With one or two values, an identifier name proves nothing.
+        known_name = name if column.nunique() > 2 else None
+        assessment = assess_identifier(known_name, all_rows)
+
+        exclusion = _find_exclusion(name, column, assessment)
+        if exclusion:
+            decision["role"], decision["reason"] = exclusion
+            continue
+        decision["role"], decision["reason"] = _describe_feature(column, correction)
+        decision["used"] = True
+        decision["correction"] = correction
+
+        bad_cells = column.isna() & original.notna()
+        if bad_cells.any():
+            position = np.flatnonzero(has_target)[bad_cells.argmax()]
+            warnings.append(
+                f"{name}: {int(bad_cells.sum())} cell(s) are not numbers and are treated "
+                f"as blank. The first is in data row {position + 1}."
+            )
+        if is_numeric_dtype(column) and (infinite := int(np.isinf(column).sum())):
+            warnings.append(f"{name}: {infinite} infinite value(s) are treated as blank.")
+        review_reason = _find_review_reason(all_rows, assessment)
+        if review_reason:
+            decision["needs_review"] = True
+            decision["review_reason"] = review_reason
+            warnings.append(f"{name}: {review_reason[0].lower()}{review_reason[1:]}")
+    return {"data": data, "columns": decisions, "warnings": warnings}
+
+
 def prepare_training_data(
     df: pd.DataFrame,
     target_column: str,
@@ -261,61 +369,37 @@ def prepare_training_data(
         raise ValueError("Column names must be unique.")
     task_type = _choose_task_type(df, target_column, task_type)
 
-    # A copy, because corrected columns replace the original ones below.
-    data = df[df[target_column].notna()].copy()
-    if len(data) < MIN_LABELLED_ROWS:
+    labels = df[target_column].dropna()
+    if len(labels) < MIN_LABELLED_ROWS:
         raise ValueError(
             f"Cannot train: at least {MIN_LABELLED_ROWS} labelled rows are needed."
         )
 
     if task_type == "classification":
-        target = _class_labels(data[target_column])
+        target = _class_labels(labels)
         if target.value_counts().min() < MIN_ROWS_PER_CLASS:
             raise ValueError(
                 f"Cannot train: every class needs at least {MIN_ROWS_PER_CLASS} rows."
             )
     else:
-        target = data[target_column].astype("float64")
+        target = labels.astype("float64")
         if not np.isfinite(target).all():
             raise ValueError("Cannot train: the target contains infinite values.")
         if target.abs().max() > MAX_TARGET_SIZE:
             raise ValueError("Cannot train: the target contains numbers that are too large.")
 
-    identifiers = analyze_dataset_quality(data)["identifier_columns"]
-    used, excluded, warnings = [], [], []
-    corrected = {"code": [], "messy_number": []}
-    for name in data.columns:
-        if name == target_column:
-            continue
-        original = data[name]
-        column, correction = _correct_column_type(name, original)
-        if correction:
-            data[name] = column
-        role = _excluded_role(name, data[name], identifiers)
-        if role:
-            excluded.append({
-                "column_name": str(name),
-                "role": role,
-                "reason": EXCLUSION_REASONS[role],
-            })
-        else:
-            used.append(name)
-            if correction:
-                corrected[correction].append(name)
-            bad_cells = column.isna() & original.notna()
-            if bad_cells.any():
-                position = np.flatnonzero(df[target_column].notna())[bad_cells.argmax()]
-                warnings.append(
-                    f"{name}: {int(bad_cells.sum())} cell(s) are not numbers and are treated "
-                    f"as blank. The first is in data row {position + 1}."
-                )
-            if is_numeric_dtype(column) and (infinite := int(np.isinf(column).sum())):
-                warnings.append(f"{name}: {infinite} infinite value(s) are treated as blank.")
-            # Check every row: leaving out unlabelled rows would create gaps.
-            if _looks_like_row_numbers(df[name]):
-                warnings.append(
-                    f"{name}: looks like row numbers. Remove it if it is not a real measurement."
-                )
+    selection = select_features(df, target_column)
+    data, warnings = selection["data"], selection["warnings"]
+    used = [item["column_name"] for item in selection["columns"] if item["used"]]
+    excluded = [
+        {"column_name": str(item["column_name"]), "role": item["role"], "reason": item["reason"]}
+        for item in selection["columns"]
+        if not item["used"] and item["role"] != "target"
+    ]
+    corrected = {
+        kind: [item["column_name"] for item in selection["columns"] if item["correction"] == kind]
+        for kind in ("code", "messy_number")
+    }
     if not used:
         raise ValueError("Cannot train: no usable feature columns.")
 
@@ -343,6 +427,7 @@ def prepare_training_data(
         "messy_numbers": corrected["messy_number"],
         "used": used,
         "excluded": excluded,
+        "columns": selection["columns"],
         "warnings": warnings,
     }
 

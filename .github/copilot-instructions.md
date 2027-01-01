@@ -6,9 +6,16 @@ DatasetOps is an AI-powered dataset preparation and machine learning development
 
 ## Technology stack
 
+In use:
+
 - Backend: Python 3.12, FastAPI
 - Data processing: Pandas, NumPy
-- Machine Learning: Scikit-learn
+- Machine learning: Scikit-learn
+- Frontend: one HTML page with plain JavaScript
+- Tests: pytest, run by GitHub Actions
+
+Planned, but not in the project yet:
+
 - Agent orchestration: LangGraph
 - Database: PostgreSQL
 - Frontend: React and TypeScript
@@ -45,5 +52,7 @@ The developer is learning software engineering and aiml engineering. Explain imp
 ## Current backend structure
 
 - backend/main.py: FastAPI application and endpoints
-- backend/services/validation.py: dataset validation logic
-- backend/test_validation.py: current validation tests
+- backend/services/: data and machine learning logic
+- backend/static/index.html: the web page
+- backend/tests/: the test suite
+- backend/benchmarks/: slow measurements that are not part of the tests

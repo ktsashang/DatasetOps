@@ -576,7 +576,7 @@ def test_apply_cleaning_approves_two_columns():
     ]
     cleaned_rows = list(csv.reader(StringIO(body["cleaned_csv"])))
     assert cleaned_rows[2] == ["20.0", "Oslo", "1"]
-    assert cleaned_rows[3] == ["30.0", "Oslo", "0"]
+    assert cleaned_rows[3] == ["30", "Oslo", "0"]
 
 
 def test_apply_cleaning_leaves_unapproved_column_blank():

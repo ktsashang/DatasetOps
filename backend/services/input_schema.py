@@ -29,7 +29,14 @@ def build_input_schema(prepared: dict, target_column: str) -> dict[str, Any]:
         name for name in categorical
         if is_bool_dtype(data[name]) or infer_dtype(data[name], skipna=True) == "boolean"
     ]
+    # Saved only when needed, so the schema of an ordinary file stays the same.
+    corrections = {
+        # Pandas already removed the zeros of these codes in training.
+        "codes_without_zeros": list(prepared["codes"]),
+        "messy_numbers": list(prepared["messy_numbers"]),
+    }
     return {
+        **{key: names for key, names in corrections.items() if names},
         "features": list(prepared["used"]),
         "dtypes": {name: str(data[name].dtype) for name in prepared["used"]},
         "numeric": list(prepared["numeric"]),
@@ -87,6 +94,8 @@ def read_like_training(column: pd.Series, name: str, schema: dict) -> pd.Series:
     if name not in schema["keeps_none"]:
         values = values.mask(values == "None", np.nan)
 
+    if name in schema.get("messy_numbers", []):
+        return values
     if name in schema["numeric"]:
         return values.map(
             lambda value: TRUE_FALSE_NUMBERS.get(TRUE_FALSE_WORDS.get(value), value)

@@ -25,9 +25,15 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from services.data_type_utils import is_complex_column, is_datetime_column
+from services.data_type_utils import (
+    is_complex_column,
+    is_datetime_column,
+    is_number_column_with_bad_cells,
+    read_amounts,
+)
 from services.identifier_utils import (
     has_identifier_name_hint,
+    is_postal_code_name,
     is_unnamed_column,
 )
 from services.quality_analyzer import analyze_dataset_quality
@@ -35,6 +41,10 @@ from services.target_analyzer import analyze_target
 
 MIN_LABELLED_ROWS = 50
 MIN_ROWS_PER_CLASS = 5
+# Fewer equal rows than this are usually chance, and hardly change a score.
+MIN_COPIED_SHARE = 0.05
+# The scores square the errors, and larger numbers would overflow.
+MAX_TARGET_SIZE = 1e100
 TEST_SIZE = 0.2
 RANDOM_SEED = 42
 TASK_TYPES = ("classification", "regression")
@@ -70,7 +80,8 @@ def _excluded_role(name, column, identifier_columns):
     """Return the EXCLUSION_REASONS key for a column, or None to keep it."""
     values = column.dropna()
     distinct = values.nunique()
-    if str(name) in identifier_columns or has_identifier_name_hint(name):
+    # A yes/no column such as id_verified cannot tell rows apart.
+    if distinct > 2 and (str(name) in identifier_columns or has_identifier_name_hint(name)):
         return "identifier"
     if is_unnamed_column(name) and _has_unique_whole_numbers(column):
         return "row_numbers"
@@ -82,6 +93,28 @@ def _excluded_role(name, column, identifier_columns):
     if is_text and distinct > 20 and distinct / len(values) > 0.5:
         return "free_text"
     return None
+
+
+def _correct_column_type(name, column):
+    """Return the column with the type a person would give it, and what changed.
+
+    One bad cell makes Pandas read a number column as text, and postal codes look
+    like numbers although they are labels. Nothing is learned from the data here.
+    """
+    if is_bool_dtype(column):
+        return column, None
+    if is_numeric_dtype(column):
+        values = column.dropna()
+        if is_postal_code_name(name) and all(float(value).is_integer() for value in values):
+            text = column.astype(object).map(
+                lambda value: np.nan if pd.isna(value) else str(int(value))
+            )
+            return text.astype(object), "code"
+        return column, None
+    numbers = read_amounts(column)
+    if is_number_column_with_bad_cells(column, numbers):
+        return numbers, "messy_number"
+    return column, None
 
 
 def _prepare_features(features):
@@ -162,6 +195,52 @@ def _class_labels(target):
     return target.astype(str)
 
 
+def _rarely_repeats_by_chance(column):
+    """Return whether a number column has more possible values than rows.
+
+    Ages repeat all the time, but amounts such as 1203.57 hardly ever do. The
+    smallest step between two values shows how precise the column is.
+    """
+    values = np.unique(column.dropna())
+    if len(values) < 2:
+        return False
+    with np.errstate(over="ignore"):
+        return (values[-1] - values[0]) / np.diff(values).min() + 1 >= len(column)
+
+
+def _find_copies(features, target, numeric):
+    """Return which rows are later copies of an earlier row, or None if none are.
+
+    A copy in both the training and the test rows makes scores look too good.
+    Equal rows are normal when columns have few different values, so rows only
+    count as copies if most repeated rows hold a precise number that is found
+    nowhere else.
+    """
+    rows = pd.concat([features, target], axis=1)
+    row_keys = pd.util.hash_pandas_object(rows, index=False)
+    copies = row_keys.duplicated()
+    if copies.mean() < MIN_COPIED_SHARE:
+        return None
+
+    repeats = row_keys.map(row_keys.value_counts())
+    numbers = [features[name] for name in numeric]
+    if is_numeric_dtype(target):
+        numbers.append(target)
+    found_nowhere_else = pd.Series(False, index=rows.index)
+    for column in filter(_rarely_repeats_by_chance, numbers):
+        found_nowhere_else |= column.map(column.value_counts()) == repeats
+    if found_nowhere_else[repeats > 1].mean() < 0.5:
+        return None
+
+    left = target[~copies]
+    if len(left) < MIN_LABELLED_ROWS or (
+        not is_numeric_dtype(target)
+        and left.value_counts().reindex(target.unique(), fill_value=0).min() < MIN_ROWS_PER_CLASS
+    ):
+        return None
+    return copies
+
+
 def prepare_training_data(
     df: pd.DataFrame,
     target_column: str,
@@ -182,7 +261,8 @@ def prepare_training_data(
         raise ValueError("Column names must be unique.")
     task_type = _choose_task_type(df, target_column, task_type)
 
-    data = df[df[target_column].notna()]
+    # A copy, because corrected columns replace the original ones below.
+    data = df[df[target_column].notna()].copy()
     if len(data) < MIN_LABELLED_ROWS:
         raise ValueError(
             f"Cannot train: at least {MIN_LABELLED_ROWS} labelled rows are needed."
@@ -198,12 +278,19 @@ def prepare_training_data(
         target = data[target_column].astype("float64")
         if not np.isfinite(target).all():
             raise ValueError("Cannot train: the target contains infinite values.")
+        if target.abs().max() > MAX_TARGET_SIZE:
+            raise ValueError("Cannot train: the target contains numbers that are too large.")
 
     identifiers = analyze_dataset_quality(data)["identifier_columns"]
     used, excluded, warnings = [], [], []
+    corrected = {"code": [], "messy_number": []}
     for name in data.columns:
         if name == target_column:
             continue
+        original = data[name]
+        column, correction = _correct_column_type(name, original)
+        if correction:
+            data[name] = column
         role = _excluded_role(name, data[name], identifiers)
         if role:
             excluded.append({
@@ -213,6 +300,17 @@ def prepare_training_data(
             })
         else:
             used.append(name)
+            if correction:
+                corrected[correction].append(name)
+            bad_cells = column.isna() & original.notna()
+            if bad_cells.any():
+                position = np.flatnonzero(df[target_column].notna())[bad_cells.argmax()]
+                warnings.append(
+                    f"{name}: {int(bad_cells.sum())} cell(s) are not numbers and are treated "
+                    f"as blank. The first is in data row {position + 1}."
+                )
+            if is_numeric_dtype(column) and (infinite := int(np.isinf(column).sum())):
+                warnings.append(f"{name}: {infinite} infinite value(s) are treated as blank.")
             # Check every row: leaving out unlabelled rows would create gaps.
             if _looks_like_row_numbers(df[name]):
                 warnings.append(
@@ -220,13 +318,20 @@ def prepare_training_data(
                 )
     if not used:
         raise ValueError("Cannot train: no usable feature columns.")
-    # train_test_split rounds the number of test rows up in the same way.
-    if math.ceil(len(data) * TEST_SIZE) < 30:
-        warnings.append("Fewer than 30 test rows, so scores may change a lot.")
-    if data.duplicated().any():
-        warnings.append("Duplicate rows can make scores look better than they are.")
 
     features, numeric, categorical = _prepare_features(data[used])
+    copies = _find_copies(features, target, numeric)
+    if copies is not None:
+        features, target = features[~copies], target[~copies]
+        warnings.append(
+            f"{int(copies.sum())} row(s) are exact copies, so each is used only once. "
+            "Copies would make the scores look better than they are."
+        )
+    elif data.duplicated().any():
+        warnings.append("Duplicate rows can make scores look better than they are.")
+    # train_test_split rounds the number of test rows up in the same way.
+    if math.ceil(len(target) * TEST_SIZE) < 30:
+        warnings.append("Fewer than 30 test rows, so scores may change a lot.")
     return {
         "task_type": task_type,
         "data": data,
@@ -234,6 +339,8 @@ def prepare_training_data(
         "target": target,
         "numeric": numeric,
         "categorical": categorical,
+        "codes": corrected["code"],
+        "messy_numbers": corrected["messy_number"],
         "used": used,
         "excluded": excluded,
         "warnings": warnings,

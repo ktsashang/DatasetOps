@@ -13,7 +13,7 @@ from services.csv_service import (
 from services.column_profiler import profile_columns
 from services.dataset_summary import summarize_dataset
 from services.advanced_quality_analyzer import analyze_advanced_quality
-from services.cleaning_executor import apply_approved_cleaning
+from services.cleaning_executor import apply_approved_cleaning, fill_original_text
 from services.cleaning_recommender import recommend_missing_value_treatment
 from services.quality_analyzer import analyze_dataset_quality
 from services.validation import validate_dataset
@@ -106,7 +106,8 @@ async def validate_uploaded_dataset(
 @app.post("/datasets/find-duplicates", tags=["Datasets"])
 async def find_uploaded_dataset_duplicates(file: UploadFile = File(...)):
     try:
-        parsed_upload = await read_csv_upload(file)
+        # Compare the text, because 007 and 7 are different codes.
+        parsed_upload = await read_csv_upload(file, as_text=True)
     except CSVServiceError as error:
         raise csv_http_error(error) from error
 
@@ -123,7 +124,8 @@ async def remove_uploaded_dataset_duplicates(
     approved: bool = Form(...),
 ):
     try:
-        parsed_upload = await read_csv_upload(file)
+        # Compare the text, because 007 and 7 are different codes.
+        parsed_upload = await read_csv_upload(file, as_text=True)
     except CSVServiceError as error:
         raise csv_http_error(error) from error
 
@@ -229,7 +231,7 @@ async def apply_uploaded_dataset_cleaning(
     approved_columns: list[str] = Form(...),
 ):
     try:
-        parsed_upload = await read_csv_upload(file)
+        parsed_upload = await read_csv_upload(file, keep_original=True)
     except CSVServiceError as error:
         raise csv_http_error(error) from error
 
@@ -247,6 +249,9 @@ async def apply_uploaded_dataset_cleaning(
             approved_columns=approved_columns,
             target_column=target_column,
         )
+        cleaned_text = await run_in_threadpool(
+            fill_original_text, parsed_upload.original, parsed_upload.dataframe, cleaned_df
+        )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -254,7 +259,7 @@ async def apply_uploaded_dataset_cleaning(
         "message": "Approved cleaning operations applied successfully.",
         "filename": parsed_upload.filename,
         "changes": changes,
-        "cleaned_csv": await run_in_threadpool(cleaned_df.to_csv, index=False),
+        "cleaned_csv": await run_in_threadpool(cleaned_text.to_csv, index=False),
     }
 
 

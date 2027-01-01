@@ -67,11 +67,15 @@ class NoUsableCSVDataError(CSVServiceError):
 
 @dataclass(frozen=True)
 class ParsedCSVUpload:
-    """Parsed CSV upload data needed by API endpoints."""
+    """Parsed CSV upload data needed by API endpoints.
+
+    ``original`` holds the same rows as text. It is only read on request.
+    """
 
     dataframe: pd.DataFrame
     filename: str
     file_size_bytes: int
+    original: pd.DataFrame | None = None
 
 
 def validate_csv_filename(filename: str | None) -> str:
@@ -163,6 +167,7 @@ def _parse_csv(contents: bytes, as_text: bool = False) -> pd.DataFrame:
 async def read_csv_upload(
     upload: AsyncReadableUpload,
     as_text: bool = False,
+    keep_original: bool = False,
 ) -> ParsedCSVUpload:
     """
     Read, validate, and parse an uploaded CSV.
@@ -171,7 +176,9 @@ async def read_csv_upload(
     calling endpoint. Domain-specific CSVServiceError subclasses describe
     failures that do not depend on HTTP or FastAPI.
 
-    Use as_text when the column types are already known, as in prediction.
+    Use as_text when the column types are not needed, or already known, as in
+    prediction. Use keep_original to get both versions, so that a changed file
+    can be written without changing how the other cells were spelled.
     """
     filename = validate_csv_filename(upload.filename)
     contents = await upload.read(MAX_UPLOAD_SIZE + 1)
@@ -185,6 +192,9 @@ async def read_csv_upload(
     try:
         # Parsing runs in a thread so other requests are not held up.
         dataframe = await asyncio.to_thread(_parse_csv, contents, as_text)
+        original = (
+            await asyncio.to_thread(_parse_csv, contents, True) if keep_original else None
+        )
     except CSVServiceError:
         raise
     except UnicodeDecodeError as error:
@@ -203,4 +213,5 @@ async def read_csv_upload(
         dataframe=dataframe,
         filename=filename,
         file_size_bytes=len(contents),
+        original=original,
     )

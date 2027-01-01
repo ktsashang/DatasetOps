@@ -59,7 +59,7 @@ def test_plan_lists_exactly_the_models_that_training_compares(task_type):
 
     models = [item["model"] for item in plan_training(df, "rating", task_type)["models"]]
 
-    assert set(models) == set(_candidates(task_type)) - {"simple_guess"}
+    assert set(models) == set(_candidates(task_type, len(df))) - {"simple_guess"}
 
 
 def test_plan_matches_what_training_does():

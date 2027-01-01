@@ -133,6 +133,33 @@ def test_category_value_reaches_the_model_unchanged(model_id, monkeypatch, colum
     assert pd.isna(seen[2])
 
 
+@pytest.fixture(scope="module")
+def mixed_code_model_id(model_folder):
+    """A model whose code column holds "1", "2" and "B", and decides the target."""
+    codes = np.random.default_rng(0).choice(["1", "2", "B"], 240)
+    df = pd.DataFrame({"code": codes, "left": np.where(codes == "1", "yes", "no")})
+    response = post("save-model", df.to_csv(index=False), target_column="left")
+    return response.json()["saved_model"]["model_id"]
+
+
+def test_blank_cell_does_not_turn_code_1_into_an_unknown_code(mixed_code_model_id):
+    """Pandas reads 1 as 1.0 when another cell is blank, so "1" became "1.0"."""
+    header = "code,note"
+    alone = predict(mixed_code_model_id, ["1,x"], header)
+    beside_blank = predict(mixed_code_model_id, ["1,x", ",x"], header)
+
+    assert alone["predictions"][0]["prediction"] == "yes"
+    assert beside_blank["predictions"][0] == alone["predictions"][0]
+    assert not any("never saw" in text for text in beside_blank["warnings"])
+
+
+@pytest.mark.parametrize("rows", [["9,x"], ["9,x", ",x"]])
+def test_unseen_code_is_still_warned_about(mixed_code_model_id, rows):
+    warnings = predict(mixed_code_model_id, rows, "code,note")["warnings"]
+
+    assert "code: contains values the model never saw." in warnings
+
+
 def test_different_spelling_of_a_code_is_not_the_same_code(model_id):
     warnings = predict(model_id, ["1,7,Basic,True,700"])["warnings"]
 

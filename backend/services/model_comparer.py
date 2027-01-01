@@ -1,5 +1,7 @@
 """Compare several models fairly, then score only the winner on test rows."""
 
+from typing import Any
+
 import pandas as pd
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
@@ -16,10 +18,31 @@ from services.model_trainer import (
 )
 
 MAX_FOLDS = 5
+MAX_ROWS_PER_TREE = 40_000
 SELECTION_SCORES = {"classification": "balanced_accuracy", "regression": "r2"}
 
 
-def _candidates(task_type):
+def _forest_settings(training_rows: int) -> dict[str, Any]:
+    """Return settings that keep a random forest fast to train and small to save.
+
+    Above MAX_ROWS_PER_TREE, every tree learns from a random sample, so a larger
+    file barely makes the trees larger. The depth matters most for the score: with
+    a limit of 12, extra rows did not help. The fixed seed gives the same forest
+    on any number of cores.
+    """
+    if training_rows < 1:
+        raise ValueError("Cannot train: at least 1 training row is needed.")
+    return {
+        "n_estimators": 100,
+        "min_samples_leaf": 5,
+        "max_depth": 20,
+        "max_samples": min(1.0, MAX_ROWS_PER_TREE / training_rows),
+        "n_jobs": -1,
+        "random_state": RANDOM_SEED,
+    }
+
+
+def _candidates(task_type: str, training_rows: int) -> dict[str, Any]:
     """Simplest first, so that a tie goes to the simpler model."""
     if task_type == "classification":
         return {
@@ -28,9 +51,7 @@ def _candidates(task_type):
             "decision_tree": DecisionTreeClassifier(
                 max_depth=5, min_samples_leaf=5, random_state=RANDOM_SEED
             ),
-            "random_forest": RandomForestClassifier(
-                n_estimators=200, min_samples_leaf=3, random_state=RANDOM_SEED
-            ),
+            "random_forest": RandomForestClassifier(**_forest_settings(training_rows)),
         }
     return {
         "simple_guess": DummyRegressor(strategy="mean"),
@@ -38,9 +59,7 @@ def _candidates(task_type):
         "decision_tree": DecisionTreeRegressor(
             max_depth=5, min_samples_leaf=5, random_state=RANDOM_SEED
         ),
-        "random_forest": RandomForestRegressor(
-            n_estimators=200, min_samples_leaf=3, random_state=RANDOM_SEED
-        ),
+        "random_forest": RandomForestRegressor(**_forest_settings(training_rows)),
     }
 
 
@@ -63,7 +82,7 @@ def compare_models(
         folds = MAX_FOLDS
         splitter = KFold(folds, shuffle=True, random_state=RANDOM_SEED)
 
-    models = _candidates(task_type)
+    models = _candidates(task_type, len(x_train))
     leaderboard = []
     for name, model in models.items():
         results = cross_val_score(
@@ -84,7 +103,7 @@ def compare_models(
     best = leaderboard[0]["model"]
 
     def test_scores(name):
-        pipeline = _build_pipeline(_candidates(task_type)[name], numeric, categorical)
+        pipeline = _build_pipeline(models[name], numeric, categorical)
         pipeline.fit(x_train, y_train)
         return _scores(task_type, y_test, pipeline.predict(x_test))
 

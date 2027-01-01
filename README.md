@@ -60,6 +60,20 @@ the models follows simple rules: with fewer than 500 rows, or fewer than 10
 rows per model input, the simplest model comes first. It is only a starting
 guess, because training compares every model and keeps the best one.
 
+## Training speed and model size
+
+The random forest trains 100 trees, using every CPU core. Each tree learns from
+at most 40,000 random rows and is at most 20 levels deep, which limits training
+time and the size of the saved model. The random seed is fixed, so the same file
+gives the same model.
+
+To measure save time, file size and test score on generated data, run this from
+`backend/`. It is slow, so it is not part of the tests:
+
+```bash
+python benchmarks/save_model.py
+```
+
 ## Choosing the kind of answer
 
 Training detects whether the target is a category or a number. To correct it,

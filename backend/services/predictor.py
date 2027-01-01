@@ -66,7 +66,7 @@ def save_best_model(
     prepared = prepare_training_data(df, target_column, task_type)
     features = prepared["features"]
     pipeline = _build_pipeline(
-        _candidates(prepared["task_type"])[best],
+        _candidates(prepared["task_type"], len(features))[best],
         prepared["numeric"],
         prepared["categorical"],
     )

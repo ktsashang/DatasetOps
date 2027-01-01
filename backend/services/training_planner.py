@@ -105,7 +105,7 @@ def _rank_models(task_type: str, rows: int, inputs: int) -> list[dict]:
             (linear, "Fast and easy to explain. Works well when effects are steady."),
             ("decision_tree", tree_reason),
         ]
-    available = _candidates(task_type)
+    available = _candidates(task_type, rows)
     return [
         {"rank": rank, "model": name, "reason": reason}
         for rank, (name, reason) in enumerate(ranked, start=1)

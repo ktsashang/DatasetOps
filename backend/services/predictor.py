@@ -1,5 +1,6 @@
 """Save the winning model on this computer and use it on new rows."""
 
+import os
 import re
 import uuid
 from pathlib import Path
@@ -9,6 +10,12 @@ import numpy as np
 import pandas as pd
 import sklearn
 
+from services.input_schema import (
+    build_input_schema,
+    find_new_columns,
+    read_like_training,
+    schema_for_older_model,
+)
 from services.model_comparer import _candidates, compare_models
 from services.model_trainer import _build_pipeline, prepare_training_data
 
@@ -25,6 +32,24 @@ def _unused_name(name: str, taken) -> str:
     while name in taken:
         name = f"model_{name}"
     return name
+
+
+def _write_model(contents: dict, path: Path) -> None:
+    """Save a model completely or not at all.
+
+    A failed save never touches ``path``, because the file is written under a
+    temporary name first. Replacing a file in the same folder is atomic.
+    """
+    temporary = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("xb") as file:
+            joblib.dump(contents, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        # After a successful replace this file no longer exists.
+        temporary.unlink(missing_ok=True)
 
 
 def save_best_model(
@@ -49,7 +74,7 @@ def save_best_model(
 
     model_id = uuid.uuid4().hex
     MODEL_DIR.mkdir(exist_ok=True)
-    joblib.dump(
+    _write_model(
         {
             "pipeline": pipeline,
             "task_type": prepared["task_type"],
@@ -61,6 +86,7 @@ def save_best_model(
                 name: set(features[name].dropna())
                 for name in prepared["categorical"]
             },
+            "schema": build_input_schema(prepared, target_column),
             "sklearn_version": sklearn.__version__,
         },
         MODEL_DIR / f"{model_id}.joblib",
@@ -86,40 +112,45 @@ def _load(model_id: str) -> dict:
     saved = joblib.load(path)
     if saved["sklearn_version"] != sklearn.__version__:
         raise ValueError("This model was saved with another scikit-learn version. Save it again.")
+    if "schema" not in saved:
+        saved["schema"] = schema_for_older_model(saved)
     return saved
 
 
 def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
     """Return one prediction per row without changing the input."""
     saved = _load(model_id)
+    schema = saved["schema"]
     if df.columns.duplicated().any():
         raise ValueError("Column names must be unique.")
-    missing = [str(name) for name in saved["features"] if name not in df.columns]
+    missing = [str(name) for name in schema["features"] if name not in df.columns]
     if missing:
         raise ValueError(f"Missing required columns: {', '.join(missing)}.")
 
     features = pd.DataFrame(index=df.index)
     warnings = []
-    for name in saved["features"]:
-        column = df[name]
+    new_columns = find_new_columns(df, schema)
+    if new_columns:
+        warnings.append(
+            f"Ignored columns that were not in the training data: {', '.join(new_columns)}."
+        )
+    for name in schema["features"]:
+        column = read_like_training(df[name], name, schema)
         blank_count = int(column.isna().sum())
         if blank_count:
             warnings.append(
                 f"{name}: {blank_count} blank value(s) filled using the training data."
             )
-        if name in saved["numeric"]:
+        if name in schema["numeric"]:
             numbers = pd.to_numeric(column, errors="coerce")
             if (numbers.isna() & column.notna()).any():
                 raise ValueError(f"Column {name} must contain only numbers.")
             features[name] = numbers.astype("float64").replace([np.inf, -np.inf], np.nan)
         else:
-            text = column.astype(object).map(
-                lambda value: np.nan if pd.isna(value) else str(value)
-            ).astype(object)
-            unseen = set(text.dropna()) - saved["known_categories"][name]
+            unseen = set(column.dropna()) - saved["known_categories"][name]
             if unseen:
                 warnings.append(f"{name}: contains values the model never saw.")
-            features[name] = text
+            features[name] = column
 
     pipeline = saved["pipeline"]
     predicted = pipeline.predict(features)
@@ -131,10 +162,10 @@ def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
         confidence = [None] * len(answers)
 
     output = df.copy()
-    new_columns = {f"predicted_{saved['target_column']}": answers}
+    answer_columns = {f"predicted_{saved['target_column']}": answers}
     if saved["task_type"] == "classification":
-        new_columns["confidence"] = confidence
-    for name, values in new_columns.items():
+        answer_columns["confidence"] = confidence
+    for name, values in answer_columns.items():
         free_name = _unused_name(name, output.columns)
         if free_name != name:
             warnings.append(

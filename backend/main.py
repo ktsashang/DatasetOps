@@ -398,7 +398,8 @@ async def predict_uploaded_dataset(
     model_id: str = Form(...),
 ):
     try:
-        parsed_upload = await read_csv_upload(file)
+        # The model's saved schema decides the types, not this file.
+        parsed_upload = await read_csv_upload(file, as_text=True)
     except CSVServiceError as error:
         raise csv_http_error(error) from error
 

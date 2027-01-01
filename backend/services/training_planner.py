@@ -58,6 +58,9 @@ def _plan_columns(df: pd.DataFrame, prepared: dict) -> list[dict]:
             "reason": decision["reason"],
             "needs_review": decision["needs_review"],
             "review_reason": decision["review_reason"],
+            "can_change": decision["can_change"],
+            "blocked_reason": decision["blocked_reason"],
+            "user_choice": decision["user_choice"],
             "missing_count": int(df[decision["column_name"]].isna().sum()),
             "steps": steps.get(decision["column_name"], []),
         }
@@ -108,9 +111,13 @@ def plan_training(
     df: pd.DataFrame,
     target_column: str,
     task_type: str | None = None,
+    include_columns: list[str] | None = None,
+    exclude_columns: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return the training plan. Raise ValueError if training would be refused."""
-    prepared = prepare_training_data(df, target_column, task_type)
+    prepared = prepare_training_data(
+        df, target_column, task_type, include_columns, exclude_columns
+    )
     chosen_type, target = prepared["task_type"], prepared["target"]
     features, categorical = prepared["features"], prepared["categorical"]
     labelled_rows, rows = len(prepared["data"]), len(target)
@@ -154,4 +161,6 @@ def plan_training(
         "selection_score": score,
         "score_reason": SCORE_DESCRIPTIONS[score],
         "warnings": warnings + prepared["warnings"],
+        # The same list without the reviews that each column already shows.
+        "general_warnings": warnings + prepared["general_warnings"],
     }

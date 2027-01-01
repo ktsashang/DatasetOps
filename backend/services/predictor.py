@@ -57,14 +57,20 @@ def save_best_model(
     df: pd.DataFrame,
     target_column: str,
     task_type: str | None = None,
+    include_columns: list[str] | None = None,
+    exclude_columns: list[str] | None = None,
 ) -> dict:
     """Compare models, refit the winner on all labelled rows and save it."""
-    comparison = compare_models(df, target_column, task_type)
+    comparison = compare_models(
+        df, target_column, task_type, include_columns, exclude_columns
+    )
     best = comparison["best_model"]
     if best == "simple_guess":
         raise ValueError("Not saved: no model was clearly better than simple guessing.")
 
-    prepared = prepare_training_data(df, target_column, task_type)
+    prepared = prepare_training_data(
+        df, target_column, task_type, include_columns, exclude_columns
+    )
     features = prepared["features"]
     pipeline = _build_pipeline(
         _candidates(prepared["task_type"], len(features))[best],

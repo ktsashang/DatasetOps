@@ -15,6 +15,7 @@ button:disabled{opacity:.45;cursor:default}:focus-visible{outline:3px solid var(
 .scroll{overflow-x:auto}table{border-collapse:collapse;margin-top:1rem}
 th,td{border:1px solid var(--line);padding:.35rem .8rem;text-align:left}
 p[role=status]{white-space:pre-line}.bad{color:var(--bad)}
+td label{display:flex;gap:.4rem;margin:0;font-weight:400;white-space:nowrap}
 </style></head><body>
 <h1>DatasetOps</h1>
 <p>Train a model on a CSV file, then predict new rows.</p>
@@ -24,7 +25,9 @@ p[role=status]{white-space:pre-line}.bad{color:var(--bad)}
 <p id="fileMsg" role="status"></p>
 <label for="target">Column to predict</label><select id="target" disabled><option value="" disabled selected>Select target column</option></select>
 <label for="kind">Kind of answer</label><select id="kind"><option value="">Detect automatically</option><option value="classification">A category</option><option value="regression">A number</option></select>
-<p id="planMsg" role="status"></p><div class="scroll" id="planColumns"></div><div class="scroll" id="planModels"></div>
+<p id="planMsg" role="status"></p><div class="scroll" id="planColumns"></div>
+<div><button id="reset" hidden>Reset to recommended</button> <button id="retry" hidden>Try again</button></div>
+<p id="planState" role="status"></p><div class="scroll" id="planModels"></div>
 <div><button id="save" disabled>Train and save model</button></div>
 <p id="trainMsg" role="status"></p><div class="scroll" id="scores"></div>
 
@@ -42,7 +45,8 @@ function say(id, text, bad) { $(id).textContent = text; $(id).className = bad ? 
 async function send(path, file, fields = {}) {
   const body = new FormData();
   body.append("file", file);
-  for (const [key, value] of Object.entries(fields)) body.append(key, value);
+  for (const [key, value] of Object.entries(fields))
+    for (const item of [value].flat()) body.append(key, item);  // a list repeats its field
   const response = await fetch("/datasets/" + path, { method: "POST", body });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Request failed (" + response.status + ").");
@@ -55,15 +59,19 @@ function table(where, headings, rows) {
     const tr = t.insertRow();
     row.forEach(value => {
       const cell = document.createElement(i ? "td" : "th");
-      cell.textContent = value ?? "";
+      cell.append(value ?? "");
       tr.append(cell);
     });
   });
   $(where).replaceChildren(t);
 }
 
+// Only changes from the recommendation are kept here and sent.
+const included = new Set(), excluded = new Set();
+const boxes = new Map();  // column name -> its checkbox, label and recommendation
+
 function trainFields() {
-  const fields = { target_column: $("target").value };
+  const fields = { target_column: $("target").value, include_columns: [...included], exclude_columns: [...excluded] };
   if ($("kind").value) fields.task_type = $("kind").value;
   return fields;
 }
@@ -71,30 +79,114 @@ function trainFields() {
 // Option 0 is the placeholder, so the user must choose a real column.
 const hasTarget = () => !$("target").disabled && $("target").selectedIndex > 0;
 
+let shown = null;  // the file and fields of the plan on screen, or null if it is not up to date
+let training = false;
+function updateSave() { $("save").disabled = !shown || training; }
+
 let planRun = 0;  // a late plan or training result must not appear under a newer selection
-function selectionChanged() {
+function selectionChanged(newColumns) {
   planRun++;
-  for (const id of ["planColumns", "planModels", "scores"]) $(id).replaceChildren();
-  say("planMsg", "");
-  say("trainMsg", "");
-  $("save").disabled = !hasTarget();
+  shown = null;
+  updateSave();
+  if (newColumns) {
+    included.clear();
+    excluded.clear();
+    boxes.clear();
+    $("planColumns").replaceChildren();
+    say("planMsg", "");
+  }
+  for (const id of ["planModels", "scores"]) $(id).replaceChildren();
+  say("planState", "");
+  say("trainMsg", training ? "Waiting for the earlier training to end. Its result will not be shown." : "");
+  $("reset").hidden = !hasTarget();
+  $("retry").hidden = true;
   if (hasTarget()) showPlan();
 }
 
-async function showPlan() {
-  const run = planRun;
-  say("planMsg", "Making a plan…");
-  try {
-    const plan = (await send("plan", $("train").files[0], trainFields())).plan;
-    if (run !== planRun) return;
-    say("planMsg", [`Plan: ${plan.task_type}. ${plan.task_reason}`, plan.score_reason, plan.model_note, ...plan.warnings].join("\n"));
-    table("planColumns", ["Column", "Role", "Blanks", "What happens", "Needs review"], plan.columns.map(c =>
-      [c.column_name, c.role.replaceAll("_", " "), c.missing_count, c.used ? c.steps.join(" ") : c.role === "target" ? c.reason : "Not used. " + c.reason,
-        c.needs_review ? "Yes. " + c.review_reason : "No"]));
-    table("planModels", ["Order", "Model", "Why"], plan.models.map(m => [m.rank, m.model.replaceAll("_", " "), m.reason]));
-  } catch (error) { if (run === planRun) say("planMsg", error.message, true); }
+// Show the user's choice at once. The server's plan follows.
+function paintBox(name) {
+  const { box, label, recommended, isTarget } = boxes.get(name);
+  box.checked = included.has(name) || (recommended && !excluded.has(name));
+  label.textContent = isTarget ? "Target" : included.has(name) ? "Added by you" : excluded.has(name) ? "Removed by you"
+    : recommended ? "Used" : "Left out";
 }
-$("target").onchange = $("kind").onchange = selectionChanged;
+
+function addBox(column) {
+  const box = document.createElement("input"), label = document.createElement("span"), both = document.createElement("label");
+  box.type = "checkbox";
+  box.disabled = !column.can_change;
+  box.setAttribute("aria-label", "Use " + column.column_name);
+  both.append(box, label);
+  // Boxes are only built for a plan without user choices, so it shows the recommendation.
+  const name = column.column_name, recommended = column.used;
+  boxes.set(name, { box, label, recommended, isTarget: column.role === "target" });
+  box.onchange = () => {
+    included.delete(name);
+    excluded.delete(name);
+    if (box.checked !== recommended) (box.checked ? included : excluded).add(name);
+    paintBox(name);
+    selectionChanged(false);
+  };
+  return both;
+}
+
+function whatHappens(c) {
+  if (c.used) return c.steps.join(" ");
+  if (c.role === "target" || c.user_choice) return c.reason;
+  const blocked = c.blocked_reason && c.blocked_reason !== c.reason ? " It cannot be included: " + c.blocked_reason : "";
+  return "Not used. " + c.reason + blocked;
+}
+
+// The table is built once per file and target. Later plans only change its texts, so
+// a checkbox keeps the keyboard focus and a click never lands on a replaced box.
+function showColumns(columns) {
+  if (!boxes.size) table("planColumns", ["Use", "Column", "Role", "Blanks", "What happens", "Needs review"],
+    columns.map(c => [addBox(c), c.column_name, "", c.missing_count, "", ""]));
+  columns.forEach((c, i) => {
+    const cells = $("planColumns").querySelector("table").rows[i + 1].cells;
+    cells[2].textContent = c.role.replaceAll("_", " ");
+    cells[4].textContent = whatHappens(c);
+    cells[5].textContent = c.needs_review ? "Yes. " + c.review_reason : "No";
+    paintBox(c.column_name);
+  });
+}
+
+// After a failed plan, the old details no longer match the checkboxes. Columns that
+// cannot be changed keep theirs, because no choice affects them.
+function clearOldDetails() {
+  for (const { box } of boxes.values()) {
+    if (!box.disabled) for (const i of [2, 4, 5]) box.closest("tr").cells[i].textContent = "–";
+  }
+}
+
+async function showPlan() {
+  const run = planRun, file = $("train").files[0], fields = trainFields();
+  say(boxes.size ? "planState" : "planMsg", boxes.size ? "Updating the plan…" : "Making a plan…");
+  try {
+    const plan = (await send("plan", file, fields)).plan;
+    if (run !== planRun) return;
+    say("planMsg", [`Plan: ${plan.task_type}. ${plan.task_reason}`, plan.score_reason, plan.model_note, ...plan.general_warnings].join("\n"));
+    showColumns(plan.columns);
+    table("planModels", ["Order", "Model", "Why"], plan.models.map(m => [m.rank, m.model.replaceAll("_", " "), m.reason]));
+    say("planState", "");
+    shown = { file, fields };
+    updateSave();
+  } catch (error) {
+    if (run !== planRun) return;
+    say("planMsg", error.message, true);
+    clearOldDetails();
+    say("planState", boxes.size ? "The plan was not updated. Change a checkbox, reset or try again." : "");
+    $("retry").hidden = false;
+  }
+}
+$("target").onchange = () => selectionChanged(true);
+$("kind").onchange = $("retry").onclick = () => selectionChanged(false);
+$("reset").onclick = () => {
+  included.clear();
+  excluded.clear();
+  for (const name of boxes.keys()) paintBox(name);
+  selectionChanged(false);
+};
 
 let fileRun = 0;  // separate from planRun: changing the kind must not cancel a loading file
 $("train").onchange = async () => {
@@ -102,7 +194,7 @@ $("train").onchange = async () => {
   $("target").length = 1;  // keep only the placeholder
   $("target").selectedIndex = 0;
   $("target").disabled = true;
-  selectionChanged();
+  selectionChanged(true);
   say("fileMsg", "");
   const file = $("train").files[0];
   if (!file) return;
@@ -118,24 +210,30 @@ $("train").onchange = async () => {
 };
 
 $("save").onclick = async () => {
-  if (!hasTarget()) return say("trainMsg", "Select a target column first.", true);
+  if (!shown || training) return;
   const run = planRun;
-  $("save").disabled = true;
+  training = true;
+  updateSave();
   $("scores").replaceChildren();
   say("trainMsg", "Training. This can take a few seconds…");
   try {
-    const saved = (await send("save-model", $("train").files[0], trainFields())).saved_model;
-    if (run !== planRun) return;
-    const kind = saved.task_type === "classification" ? "a category" : "a number";
-    const unused = saved.excluded_columns.map(c => `Column not used: ${c.column_name}. ${c.reason}`);
-    $("model").value = saved.model_id;
-    predictionChanged();
-    say("trainMsg", [`Saved model: ${saved.model.replaceAll("_", " ")}, predicting ${kind}.`,
-      "New data needs these columns: " + saved.required_columns.join(", ") + ".", ...unused, ...saved.warnings].join("\n"));
-    table("scores", ["Score on unseen test rows", "Value"], Object.entries(saved.test_metrics));
+    const saved = (await send("save-model", shown.file, shown.fields)).saved_model;
+    if (run === planRun) showSaved(saved);
   } catch (error) { if (run === planRun) say("trainMsg", error.message, true); }
-  if (run === planRun) $("save").disabled = false;
+  training = false;
+  updateSave();
+  if (run !== planRun) say("trainMsg", "");
 };
+
+function showSaved(saved) {
+  const kind = saved.task_type === "classification" ? "a category" : "a number";
+  const unused = saved.excluded_columns.map(c => `Column not used: ${c.column_name}. ${c.reason}`);
+  $("model").value = saved.model_id;
+  predictionChanged();
+  say("trainMsg", [`Saved model: ${saved.model.replaceAll("_", " ")}, predicting ${kind}.`,
+    "New data needs these columns: " + saved.required_columns.join(", ") + ".", ...unused, ...saved.warnings].join("\n"));
+  table("scores", ["Score on unseen test rows", "Value"], Object.entries(saved.test_metrics));
+}
 
 let predictRun = 0;  // late predictions must not appear under a newer file or model
 function predictionChanged() {

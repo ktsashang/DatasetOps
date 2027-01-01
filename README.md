@@ -72,6 +72,30 @@ them. Columns left out show the reason instead.
 Postal codes such as `zip_code` are used as categories, because they are labels
 and not amounts.
 
+## Choosing the columns yourself
+
+`plan`, `train-baseline`, `compare-models` and `save-model` accept two optional
+form fields. Repeat a field once per column name. Names must match exactly and
+may contain commas.
+
+- `exclude_columns` removes a column that would be used.
+- `include_columns` brings back an identifier or a column of row numbers. It is
+  then used with a warning. Empty or constant columns, dates and free text can
+  never be included, so unique UUIDs cannot be either.
+
+Choices that match the recommendation change nothing. The request fails with an
+explanation if a name is unknown, is the target or is in both lists, if an
+included column cannot be used, or if no column is left.
+
+For every column, the plan has `can_change`, `user_choice` and `blocked_reason`,
+which says why a column cannot be included. `can_change` looks at one column at a
+time, so it does not know which column is the last one left. `general_warnings`
+holds the warnings without the reviews that each column already shows.
+
+On the web page, use the checkboxes in the plan. "Reset to recommended" undoes
+your choices, and so does changing the file or the target. Training uses exactly
+the plan on the screen.
+
 ## Messy numbers
 
 If at least 90% of a text column with more than 20 different values are numbers,

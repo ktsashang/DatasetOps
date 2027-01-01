@@ -200,22 +200,8 @@ def _parse_csv(contents: bytes, as_text: bool = False) -> pd.DataFrame:
     return df
 
 
-async def read_csv_upload(
-    upload: AsyncReadableUpload,
-    as_text: bool = False,
-    keep_original: bool = False,
-) -> ParsedCSVUpload:
-    """
-    Read, validate, and parse an uploaded CSV.
-
-    HTTP-specific status codes and FastAPI response details are handled by the
-    calling endpoint. Domain-specific CSVServiceError subclasses describe
-    failures that do not depend on HTTP or FastAPI.
-
-    Use as_text when the column types are not needed, or already known, as in
-    prediction. Use keep_original to get both versions, so that a changed file
-    can be written without changing how the other cells were spelled.
-    """
+async def receive_csv_upload(upload: AsyncReadableUpload) -> tuple[str, bytes]:
+    """Return the filename and bytes of an upload, without parsing them."""
     filename = validate_csv_filename(upload.filename)
     contents = await upload.read(MAX_UPLOAD_SIZE + 1)
 
@@ -224,13 +210,24 @@ async def read_csv_upload(
 
     if not contents:
         raise EmptyCSVFileError("The uploaded file is empty.")
+    return filename, contents
 
+
+def parse_csv_contents(
+    contents: bytes,
+    filename: str,
+    as_text: bool = False,
+    keep_original: bool = False,
+) -> ParsedCSVUpload:
+    """Validate and parse CSV bytes, either just uploaded or saved earlier.
+
+    Use as_text when the column types are not needed, or already known, as in
+    prediction. Use keep_original to get both versions, so that a changed file
+    can be written without changing how the other cells were spelled.
+    """
     try:
-        # Parsing runs in a thread so other requests are not held up.
-        dataframe = await asyncio.to_thread(_parse_csv, contents, as_text)
-        original = (
-            await asyncio.to_thread(_parse_csv, contents, True) if keep_original else None
-        )
+        dataframe = _parse_csv(contents, as_text)
+        original = _parse_csv(contents, as_text=True) if keep_original else None
     except CSVServiceError:
         raise
     except UnicodeDecodeError as error:
@@ -250,4 +247,24 @@ async def read_csv_upload(
         filename=filename,
         file_size_bytes=len(contents),
         original=original,
+    )
+
+
+async def read_csv_upload(
+    upload: AsyncReadableUpload,
+    as_text: bool = False,
+    keep_original: bool = False,
+) -> ParsedCSVUpload:
+    """
+    Read, validate, and parse an uploaded CSV.
+
+    HTTP-specific status codes and FastAPI response details are handled by the
+    calling endpoint. Domain-specific CSVServiceError subclasses describe
+    failures that do not depend on HTTP or FastAPI. See parse_csv_contents for
+    the options.
+    """
+    filename, contents = await receive_csv_upload(upload)
+    # Parsing runs in a thread so other requests are not held up.
+    return await asyncio.to_thread(
+        parse_csv_contents, contents, filename, as_text, keep_original
     )

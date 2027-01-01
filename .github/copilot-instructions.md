@@ -11,13 +11,13 @@ In use:
 - Backend: Python 3.12, FastAPI
 - Data processing: Pandas, NumPy
 - Machine learning: Scikit-learn
+- Database: SQLite by default, PostgreSQL through DATABASE_URL, with SQLAlchemy and Alembic
 - Frontend: one HTML page with plain JavaScript
 - Tests: pytest, run by GitHub Actions
 
 Planned, but not in the project yet:
 
 - Agent orchestration: LangGraph
-- Database: PostgreSQL
 - Frontend: React and TypeScript
 - Experiment tracking: MLflow
 - Deployment: Docker
@@ -61,11 +61,16 @@ The developer is learning software engineering and aiml engineering. Explain imp
   - Cleaning: cleaning_recommender.py, cleaning_executor.py, duplicate_handler.py
   - Training: model_trainer.py (select_features decides which columns are used, and
     _build_pipeline holds every fitted step), model_comparer.py, training_planner.py
+  - Saved data: database.py (tables, sessions, migrations), dataset_store.py,
+    model_store.py, run_store.py (trains and records every run)
+  - Errors: errors.py (UserInputError has a message that is safe to store)
   - Prediction: input_schema.py (how training read each column), predictor.py (saves
     models and predicts)
-- backend/models/: saved models, created by the app and ignored by Git
+- backend/migrations/, backend/alembic.ini: database migrations, applied at startup
+- backend/models/, backend/datasets/, backend/datasetops.db: saved data, created by the
+  app and ignored by Git
 - backend/static/index.html: the web page
-- backend/tests/: the test suite
+- backend/tests/: the test suite. conftest.py gives every test temporary storage.
 - backend/benchmarks/: slow measurements that are not part of the tests
 - backend/sample_*.csv: small example files
 - requirements.txt: pinned dependencies

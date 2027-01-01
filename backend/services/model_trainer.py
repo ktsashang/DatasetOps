@@ -44,6 +44,7 @@ from services.date_features import (
     is_ambiguous_order,
     read_dates,
 )
+from services.errors import UserInputError
 from services.identifier_utils import (
     has_identifier_name_hint,
     is_postal_code_name,
@@ -95,7 +96,7 @@ RANDOM_SPLIT_WARNING = (
 )
 
 
-class NoUsableColumnsError(ValueError):
+class NoUsableColumnsError(UserInputError):
     """Raised when no column is left to learn from.
 
     ``decisions`` says why for every column, as returned by select_features, so that
@@ -302,15 +303,15 @@ def _choose_task_type(df, target_column, requested):
     detected = analyze_target(df, target_column)["task_type"]
     if requested is None or detected == "unusable":
         if detected not in TASK_TYPES:
-            raise ValueError(f"Cannot train: the target type is {detected}.")
+            raise UserInputError(f"Cannot train: the target type is {detected}.")
         return detected
     if requested not in TASK_TYPES:
-        raise ValueError(f"task_type must be one of: {', '.join(TASK_TYPES)}.")
+        raise UserInputError(f"task_type must be one of: {', '.join(TASK_TYPES)}.")
     target = df[target_column]
     if requested == "regression" and (
         is_bool_dtype(target) or not is_numeric_dtype(target)
     ):
-        raise ValueError("Cannot train: regression needs a target with only numbers.")
+        raise UserInputError("Cannot train: regression needs a target with only numbers.")
     return requested
 
 
@@ -380,12 +381,12 @@ def _check_choices(df, target_column, include_columns, exclude_columns):
     )
     unknown = sorted(str(name) for name in (included | excluded) - set(df.columns))
     if unknown:
-        raise ValueError(f"Unknown column(s): {', '.join(unknown)}.")
+        raise UserInputError(f"Unknown column(s): {', '.join(unknown)}.")
     if target_column in included | excluded:
-        raise ValueError(f"{target_column} is the target, so it cannot be included or excluded.")
+        raise UserInputError(f"{target_column} is the target, so it cannot be included or excluded.")
     both = sorted(str(name) for name in included & excluded)
     if both:
-        raise ValueError(f"Column(s) in both the included and excluded list: {', '.join(both)}.")
+        raise UserInputError(f"Column(s) in both the included and excluded list: {', '.join(both)}.")
     return included, excluded
 
 
@@ -506,12 +507,32 @@ def select_features(
             decision["review_reason"] = review_reason
             warnings.append(f"{name}: {review_reason[0].lower()}{review_reason[1:]}")
     if refused:
-        raise ValueError(" ".join(refused))
+        raise UserInputError(" ".join(refused))
     return {
         "data": data,
         "columns": decisions,
         "warnings": warnings,
         "general_warnings": general_warnings,
+    }
+
+
+def list_excluded(decisions: list[dict]) -> list[dict]:
+    """Return the columns that select_features left out, with the reasons."""
+    return [
+        {"column_name": str(item["column_name"]), "role": item["role"], "reason": item["reason"]}
+        for item in decisions
+        if not item["used"] and item["role"] != "target"
+    ]
+
+
+def describe_training(prepared: dict) -> dict:
+    """Return which columns were used and how dates were read, for the results."""
+    return {
+        "features_used": [str(name) for name in prepared["used"]],
+        "excluded_columns": prepared["excluded"],
+        "date_formats": {
+            str(name): date_format_label(key) for name, key in prepared["dates"].items()
+        },
     }
 
 
@@ -529,48 +550,44 @@ def prepare_training_data(
         if is_complex_column(df.iloc[:, position])
     ]
     if complex_columns:
-        raise ValueError(
+        raise UserInputError(
             "Cannot train with complex-valued columns: "
             f"{', '.join(complex_columns)}."
         )
     if df.columns.duplicated().any():
-        raise ValueError("Column names must be unique.")
+        raise UserInputError("Column names must be unique.")
     # A few different prices would otherwise be trained as categories.
     if (
         target_column in df.columns
         and has_unclear_commas(df)
         and is_comma_number_column(df[target_column])
     ):
-        raise ValueError(f"Cannot train: the target {target_column} {COMMA_NUMBER_ADVICE}")
+        raise UserInputError(f"Cannot train: the target {target_column} {COMMA_NUMBER_ADVICE}")
     task_type = _choose_task_type(df, target_column, task_type)
 
     labels = df[target_column].dropna()
     if len(labels) < MIN_LABELLED_ROWS:
-        raise ValueError(
+        raise UserInputError(
             f"Cannot train: at least {MIN_LABELLED_ROWS} labelled rows are needed."
         )
 
     if task_type == "classification":
         target = _class_labels(labels)
         if target.value_counts().min() < MIN_ROWS_PER_CLASS:
-            raise ValueError(
+            raise UserInputError(
                 f"Cannot train: every class needs at least {MIN_ROWS_PER_CLASS} rows."
             )
     else:
         target = labels.astype("float64")
         if not np.isfinite(target).all():
-            raise ValueError("Cannot train: the target contains infinite values.")
+            raise UserInputError("Cannot train: the target contains infinite values.")
         if target.abs().max() > MAX_TARGET_SIZE:
-            raise ValueError("Cannot train: the target contains numbers that are too large.")
+            raise UserInputError("Cannot train: the target contains numbers that are too large.")
 
     selection = select_features(df, target_column, include_columns, exclude_columns)
     data, later_warnings = selection["data"], []
     used = [item["column_name"] for item in selection["columns"] if item["used"]]
-    excluded = [
-        {"column_name": str(item["column_name"]), "role": item["role"], "reason": item["reason"]}
-        for item in selection["columns"]
-        if not item["used"] and item["role"] != "target"
-    ]
+    excluded = list_excluded(selection["columns"])
     corrected = {
         kind: [item["column_name"] for item in selection["columns"] if item["correction"] == kind]
         for kind in ("code", "messy_number")
@@ -644,7 +661,6 @@ def train_baseline_model(
     )
     task_type, data = prepared["task_type"], prepared["data"]
     numeric, categorical = prepared["numeric"], prepared["categorical"]
-    used, excluded = prepared["used"], prepared["excluded"]
     x_train, x_test, y_train, y_test = split_data(prepared)
 
     if task_type == "classification":
@@ -676,8 +692,7 @@ def train_baseline_model(
         "train_rows": len(x_train),
         "test_rows": len(x_test),
         "rows_without_target": int(len(df) - len(data)),
-        "features_used": [str(name) for name in used],
-        "excluded_columns": excluded,
+        **describe_training(prepared),
         "metrics": metrics,
         "simple_guess_metrics": baseline,
         "warnings": warnings,

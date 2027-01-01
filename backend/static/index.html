@@ -6,7 +6,7 @@
 :root{color-scheme:light dark;--bg:#f4f7f6;--ink:#17231f;--line:#c4d3ce;--act:#0b6e63;--on:#fff;--bad:#a3261b}
 @media(prefers-color-scheme:dark){:root{--bg:#101a17;--ink:#e3ede9;--line:#31453e;--act:#5cc7b5;--on:#08231e;--bad:#ff9c91}}
 body{margin:0 auto;max-width:46rem;padding:2rem 1rem 4rem;background:var(--bg);color:var(--ink);font:1rem/1.5 "Avenir Next",system-ui,sans-serif}
-h1{margin:0;font-size:2.2rem}h2{margin:2.5rem 0 .5rem;padding-top:1rem;border-top:2px solid var(--ink);font-size:1.3rem}
+h1{margin:0;font-size:2.2rem}h3{margin:1.5rem 0 0;font-size:1rem}h2{margin:2.5rem 0 .5rem;padding-top:1rem;border-top:2px solid var(--ink);font-size:1.3rem}
 label{display:block;margin:1rem 0 .25rem;font-weight:600}
 input,select,button{font:inherit;color:inherit;max-width:100%}
 select,input[type=text]{width:22rem;padding:.4rem;background:var(--bg);border:1px solid var(--line)}
@@ -14,7 +14,7 @@ button{margin-top:1rem;padding:.55rem 1.1rem;border:0;background:var(--act);colo
 button:disabled{opacity:.45;cursor:default}:focus-visible{outline:3px solid var(--act);outline-offset:2px}
 .scroll{overflow-x:auto}table{border-collapse:collapse;margin-top:1rem}
 th,td{border:1px solid var(--line);padding:.35rem .8rem;text-align:left}
-p[role=status]{white-space:pre-line}.bad{color:var(--bad)}
+td button{margin:0;padding:.2rem .6rem}p[role=status]{white-space:pre-line}.bad{color:var(--bad)}
 td label{display:flex;gap:.4rem;margin:0;font-weight:400;white-space:nowrap}
 </style></head><body>
 <h1>DatasetOps</h1>
@@ -23,6 +23,8 @@ td label{display:flex;gap:.4rem;margin:0;font-weight:400;white-space:nowrap}
 <h2>1. Train</h2>
 <label for="train">Training data (CSV)</label><input id="train" type="file" accept=".csv">
 <p id="fileMsg" role="status"></p>
+<div><button id="keep" hidden>Save dataset</button></div>
+<h3>Saved datasets</h3><p id="datasetMsg" role="status"></p><div class="scroll" id="datasets"></div>
 <label for="target">Column to predict</label><select id="target" disabled><option value="" disabled selected>Select target column</option></select>
 <label for="kind">Kind of answer</label><select id="kind"><option value="">Detect automatically</option><option value="classification">A category</option><option value="regression">A number</option></select>
 <p id="planMsg" role="status"></p><div class="scroll" id="planColumns"></div>
@@ -32,7 +34,7 @@ td label{display:flex;gap:.4rem;margin:0;font-weight:400;white-space:nowrap}
 <p id="trainMsg" role="status"></p><div class="scroll" id="scores"></div>
 
 <h2>2. Predict</h2>
-<label for="model">Model ID</label><input id="model" type="text" placeholder="Filled in after training">
+<h3>Saved models</h3><p id="modelMsg" role="status"></p><div class="scroll" id="models"></div>
 <label for="fresh">New data (CSV)</label><input id="fresh" type="file" accept=".csv">
 <div><button id="predict">Predict</button></div>
 <p id="predictMsg" role="status"></p><a id="download" hidden download="predictions.csv">Download predictions (CSV)</a>
@@ -42,12 +44,8 @@ td label{display:flex;gap:.4rem;margin:0;font-weight:400;white-space:nowrap}
 const $ = id => document.getElementById(id);
 function say(id, text, bad) { $(id).textContent = text; $(id).className = bad ? "bad" : ""; }
 
-async function send(path, file, fields = {}) {
-  const body = new FormData();
-  body.append("file", file);
-  for (const [key, value] of Object.entries(fields))
-    for (const item of [value].flat()) body.append(key, item);  // a list repeats its field
-  const response = await fetch("/datasets/" + path, { method: "POST", body });
+async function call(path, options) {
+  const response = await fetch(path, options);
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = new Error(typeof data.detail === "string" ? data.detail : "Request failed (" + response.status + ").");
@@ -55,6 +53,15 @@ async function send(path, file, fields = {}) {
     throw error;
   }
   return data;
+}
+
+// A source is { file } for a chosen file, or has the datasetId of a saved one.
+function send(path, source, fields = {}) {
+  const body = new FormData();
+  if (!source.datasetId) body.append("file", source.file);
+  for (const [key, value] of Object.entries(fields))
+    for (const item of [value].flat()) body.append(key, item);  // a list repeats its field
+  return call("/datasets/" + (source.datasetId ? source.datasetId + "/" : "") + path, { method: "POST", body });
 }
 
 function table(where, headings, rows) {
@@ -83,7 +90,8 @@ function trainFields() {
 // Option 0 is the placeholder, so the user must choose a real column.
 const hasTarget = () => !$("target").disabled && $("target").selectedIndex > 0;
 
-let shown = null;  // the file and fields of the plan on screen, or null if it is not up to date
+let source = null;  // the data to train on, or null
+let shown = null;  // the source and fields of the plan on screen, or null if it is not up to date
 let training = false;
 function updateSave() { $("save").disabled = !shown || training; }
 
@@ -164,16 +172,16 @@ function clearOldDetails() {
 }
 
 async function showPlan() {
-  const run = planRun, file = $("train").files[0], fields = trainFields();
+  const run = planRun, data = source, fields = trainFields();
   say(boxes.size ? "planState" : "planMsg", boxes.size ? "Updating the plan…" : "Making a plan…");
   try {
-    const plan = (await send("plan", file, fields)).plan;
+    const plan = (await send("plan", data, fields)).plan;
     if (run !== planRun) return;
     say("planMsg", [`Plan: ${plan.task_type}. ${plan.task_reason}`, plan.score_reason, plan.model_note, ...plan.general_warnings].join("\n"));
     showColumns(plan.columns);
     table("planModels", ["Order", "Model", "Why"], plan.models.map(m => [m.rank, m.model.replaceAll("_", " "), m.reason]));
     say("planState", "");
-    shown = { file, fields };
+    shown = { data, fields };
     updateSave();
   } catch (error) {
     if (run !== planRun) return;
@@ -195,24 +203,94 @@ $("reset").onclick = () => {
 };
 
 let fileRun = 0;  // separate from planRun: changing the kind must not cancel a loading file
-$("train").onchange = async () => {
+async function openSource(newSource) {
   const run = ++fileRun;
+  source = newSource;
+  $("keep").hidden = true;
+  if (!source?.file) $("train").value = "";
   $("target").length = 1;  // keep only the placeholder
   $("target").selectedIndex = 0;
   $("target").disabled = true;
   selectionChanged(true);
   say("fileMsg", "");
-  const file = $("train").files[0];
-  if (!file) return;
+  if (!source) return;
   say("fileMsg", "Reading the file…");
   try {
-    const info = (await send("preview", file)).dataset;
+    const info = (await (source.datasetId ? call("/datasets/" + source.datasetId) : send("preview", source))).dataset;
     if (run !== fileRun) return;
     // The explicit value keeps the exact name; otherwise the browser trims spaces.
     for (const { column_name: name } of info.columns) $("target").add(new Option(name, name));
     $("target").disabled = false;
-    say("fileMsg", `${info.total_rows} rows, ${info.total_columns} columns, ${info.total_missing_values} blank cells, ${info.duplicate_rows} duplicate rows.`);
+    $("keep").hidden = Boolean(source.datasetId);
+    say("fileMsg", `${info.filename}: ${info.total_rows} rows, ${info.total_columns} columns, ${info.total_missing_values} blank cells, ${info.duplicate_rows} duplicate rows.`);
   } catch (error) { if (run === fileRun) say("fileMsg", error.message, true); }
+}
+$("train").onchange = () => openSource($("train").files[0] ? { file: $("train").files[0] } : null);
+
+function megabytes(bytes) { return bytes < 1e5 ? Math.ceil(bytes / 1000) + " kB" : (bytes / 1e6).toFixed(1) + " MB"; }
+function when(time) { return new Date(time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }); }
+function button(text, label, action) {
+  const b = document.createElement("button");
+  b.textContent = text;
+  b.setAttribute("aria-label", label);
+  b.onclick = () => action(b);
+  return b;
+}
+
+function deleteButton(name, path, message, refresh, afterwards) {
+  return button("Delete", "Delete " + name, async b => {
+    if (!confirm(`Delete ${name}? The file cannot be restored. The run history is kept.`)) return;
+    b.disabled = true;
+    try {
+      await call(path, { method: "DELETE" });
+      say(message, "");
+      afterwards();
+      await refresh();
+    } catch (error) {
+      b.disabled = false;
+      say(message, error.message, true);
+    }
+  });
+}
+
+let datasetsRun = 0;  // an older list must not replace a newer one
+async function showDatasets() {
+  const run = ++datasetsRun;
+  try {
+    const { datasets } = await call("/datasets");
+    if (run !== datasetsRun) return;
+    if (!datasets.length) return $("datasets").replaceChildren("No saved datasets yet.");
+    table("datasets", ["File", "Rows", "Columns", "Size", "Saved", "", ""], datasets.map(d => {
+      const use = button("Use", "Use " + d.filename, () => openSource({ datasetId: d.dataset_id }));
+      use.disabled = d.file_missing;
+      return [d.filename + (d.file_missing ? " (file is missing)" : ""), d.row_count, d.column_count,
+        megabytes(d.file_size_bytes), when(d.created_at), use,
+        deleteButton(`the dataset ${d.filename}`, "/datasets/" + d.dataset_id, "datasetMsg", showDatasets, () => datasetDeleted(d.dataset_id))];
+    }));
+  } catch (error) { if (run === datasetsRun) say("datasetMsg", error.message, true); }
+}
+
+// A chosen file can still be used after its saved copy is gone.
+function datasetDeleted(id) {
+  if (source?.datasetId !== id) return;
+  if (!source.file) return openSource(null);
+  delete source.datasetId;
+  $("keep").hidden = false;
+}
+
+$("keep").onclick = async () => {
+  const mine = source, body = new FormData();
+  body.append("file", mine.file);
+  $("keep").disabled = true;
+  say("datasetMsg", "Saving…");
+  try {
+    // From now on this source is trained by its ID, so its runs belong to the dataset.
+    mine.datasetId = (await call("/datasets", { method: "POST", body })).dataset.dataset_id;
+    if (mine === source) $("keep").hidden = true;
+    say("datasetMsg", "Dataset saved.");
+    await showDatasets();
+  } catch (error) { say("datasetMsg", error.message, true); }
+  $("keep").disabled = false;
 };
 
 $("save").onclick = async () => {
@@ -223,8 +301,9 @@ $("save").onclick = async () => {
   $("scores").replaceChildren();
   say("trainMsg", "Training. This can take a few seconds…");
   try {
-    const saved = (await send("save-model", shown.file, shown.fields)).saved_model;
+    const saved = (await send("save-model", shown.data, shown.fields)).saved_model;
     if (run === planRun) showSaved(saved);
+    await showModels();
   } catch (error) { if (run === planRun) say("trainMsg", error.message, true); }
   training = false;
   updateSave();
@@ -234,7 +313,7 @@ $("save").onclick = async () => {
 function showSaved(saved) {
   const kind = saved.task_type === "classification" ? "a category" : "a number";
   const unused = saved.excluded_columns.map(c => `Column not used: ${c.column_name}. ${c.reason}`);
-  $("model").value = saved.model_id;
+  chosenModel = saved.model_id;
   predictionChanged();
   say("trainMsg", [`Saved model: ${saved.model.replaceAll("_", " ")}, predicting ${kind}.`,
     "New data needs these columns: " + saved.required_columns.join(", ") + ".", ...unused, ...saved.warnings].join("\n"));
@@ -249,17 +328,49 @@ function predictionChanged() {
   say("predictMsg", "");
   $("predict").disabled = false;
 }
-$("fresh").onchange = $("model").oninput = predictionChanged;
+$("fresh").onchange = predictionChanged;
+
+let chosenModel = "";
+let modelsRun = 0;
+async function showModels() {
+  const run = ++modelsRun;
+  try {
+    const { models } = await call("/models");
+    if (run !== modelsRun) return;
+    if (!models.length) return $("models").replaceChildren("No saved models yet.");
+    table("models", ["Use", "Target", "Model", "Score", "Saved", "Size", ""], models.map(m => {
+      const target = m.details_known ? m.target_column : `Older model ${m.model_id.slice(0, 8)}, details unknown`;
+      const name = `${m.details_known ? "the model for " : ""}${target}, saved ${when(m.created_at)}`;
+      const choice = document.createElement("input");
+      choice.type = "radio";
+      choice.name = "model";
+      choice.disabled = m.file_missing;
+      choice.checked = m.model_id === chosenModel;
+      choice.setAttribute("aria-label", "Use " + name);
+      choice.onchange = () => { chosenModel = m.model_id; predictionChanged(); };
+      const score = m.score === null ? "–" : `${m.score} (${m.score_name.replaceAll("_", " ")})`;
+      return [choice, target + (m.file_missing ? " (file is missing)" : ""), m.model_type?.replaceAll("_", " ") ?? "–", score,
+        when(m.created_at), megabytes(m.file_size_bytes),
+        deleteButton(name, "/models/" + m.model_id, "modelMsg", showModels, () => modelDeleted(m.model_id))];
+    }));
+  } catch (error) { if (run === modelsRun) say("modelMsg", error.message, true); }
+}
+
+function modelDeleted(id) {
+  if (id !== chosenModel) return;
+  chosenModel = "";
+  predictionChanged();
+}
 
 $("predict").onclick = async () => {
   predictionChanged();
   const run = predictRun;
   const file = $("fresh").files[0];
-  if (!file || !$("model").value.trim()) return say("predictMsg", "Add a model ID and a CSV file first.", true);
+  if (!file || !chosenModel) return say("predictMsg", "Choose a saved model and a CSV file first.", true);
   $("predict").disabled = true;
   say("predictMsg", "Predicting…");
   try {
-    const result = (await send("predict", file, { model_id: $("model").value.trim() })).result;
+    const result = (await send("predict", { file }, { model_id: chosenModel })).result;
     if (run !== predictRun) return;
     say("predictMsg", [`${result.predictions.length} predictions for ${result.target_column}.`,
       ...Object.entries(result.date_formats).map(([name, format]) => `${name}: read as ${format}.`), ...result.warnings].join("\n"));
@@ -271,4 +382,7 @@ $("predict").onclick = async () => {
   } catch (error) { if (run === predictRun) say("predictMsg", error.message, true); }
   if (run === predictRun) $("predict").disabled = false;
 };
+
+showDatasets();
+showModels();
 </script></body></html>

@@ -10,6 +10,8 @@ To compare with another version, give the path of its backend folder:
 """
 
 import argparse
+import importlib.util
+import os
 import sys
 import tempfile
 import time
@@ -51,6 +53,12 @@ def measure(rows: int, task_type: str) -> str:
     contents = make_csv(rows, task_type)
     with tempfile.TemporaryDirectory() as folder:
         predictor.MODEL_DIR = Path(folder)
+        # Versions without a database have nothing to prepare.
+        if importlib.util.find_spec("services.database"):
+            from services import database
+
+            os.environ["DATABASE_URL"] = f"sqlite:///{Path(folder) / 'benchmark.db'}"
+            database.run_migrations()
         start = time.perf_counter()
         response = TestClient(app).post(
             "/datasets/save-model",

@@ -3,7 +3,9 @@
 import os
 import re
 import uuid
+from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
 
 import joblib
 import numpy as np
@@ -18,6 +20,7 @@ from services.data_type_utils import (
     read_amounts,
 )
 from services.date_features import date_format_label, describe_bad_dates, read_dates
+from services.errors import UserInputError
 from services.input_schema import (
     build_input_schema,
     find_new_columns,
@@ -34,6 +37,19 @@ MODEL_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 class ModelNotFoundError(ValueError):
     """Raised when there is no saved model with the given ID."""
 
+    def __init__(self) -> None:
+        super().__init__(
+            "No saved model has that ID. It was deleted, or its file is missing."
+        )
+
+
+class NoBetterThanGuessingError(UserInputError):
+    """Raised when no model is worth saving. ``comparison`` still has all scores."""
+
+    def __init__(self, comparison: dict) -> None:
+        super().__init__("Not saved: no model was clearly better than simple guessing.")
+        self.comparison = comparison
+
 
 def _unused_name(name: str, taken) -> str:
     """Return a column name that will not replace one of the user's columns."""
@@ -42,8 +58,15 @@ def _unused_name(name: str, taken) -> str:
     return name
 
 
-def _write_model(contents: dict, path: Path) -> None:
-    """Save a model completely or not at all.
+def model_path(model_id: str) -> Path:
+    """Return where a model is stored. Refuse anything but a generated ID."""
+    if not MODEL_ID_PATTERN.fullmatch(model_id):
+        raise ModelNotFoundError()
+    return MODEL_DIR / f"{model_id}.joblib"
+
+
+def write_atomically(path: Path, write: Callable[[BinaryIO], object]) -> None:
+    """Save a file completely or not at all. ``write`` receives the open file.
 
     A failed save never touches ``path``, because the file is written under a
     temporary name first. Replacing a file in the same folder is atomic.
@@ -51,13 +74,18 @@ def _write_model(contents: dict, path: Path) -> None:
     temporary = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.tmp")
     try:
         with temporary.open("xb") as file:
-            joblib.dump(contents, file)
+            write(file)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, path)
     finally:
         # After a successful replace this file no longer exists.
         temporary.unlink(missing_ok=True)
+
+
+def _write_model(contents: dict, path: Path) -> None:
+    """Save a model completely or not at all."""
+    write_atomically(path, lambda file: joblib.dump(contents, file))
 
 
 def save_best_model(
@@ -73,7 +101,7 @@ def save_best_model(
     )
     best = comparison["best_model"]
     if best == "simple_guess":
-        raise ValueError("Not saved: no model was clearly better than simple guessing.")
+        raise NoBetterThanGuessingError(comparison)
 
     prepared = prepare_training_data(
         df, target_column, task_type, include_columns, exclude_columns
@@ -104,27 +132,26 @@ def save_best_model(
             "schema": build_input_schema(prepared, target_column),
             "sklearn_version": sklearn.__version__,
         },
-        MODEL_DIR / f"{model_id}.joblib",
+        model_path(model_id),
     )
     return {
+        **comparison,
         "model_id": model_id,
         "model": best,
-        "task_type": prepared["task_type"],
-        "excluded_columns": prepared["excluded"],
         "required_columns": [str(name) for name in features.columns],
-        "test_metrics": comparison["test_metrics"],
-        "warnings": comparison["warnings"],
     }
 
 
 def _load(model_id: str) -> dict:
     """Load only a file this app created. Never load uploaded model files."""
-    if not MODEL_ID_PATTERN.fullmatch(model_id):
-        raise ModelNotFoundError("No saved model has that ID.")
-    path = MODEL_DIR / f"{model_id}.joblib"
+    path = model_path(model_id)
     if not path.is_file():
-        raise ModelNotFoundError("No saved model has that ID.")
-    saved = joblib.load(path)
+        raise ModelNotFoundError()
+    try:
+        saved = joblib.load(path)
+    except FileNotFoundError:
+        # It was deleted by another request just now.
+        raise ModelNotFoundError() from None
     if saved["sklearn_version"] != sklearn.__version__:
         raise ValueError("This model was saved with another scikit-learn version. Save it again.")
     if "schema" not in saved:

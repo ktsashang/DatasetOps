@@ -13,6 +13,7 @@ from pandas.api.types import (
 )
 
 from services.data_type_utils import is_complex_column, is_datetime_column
+from services.errors import UserInputError
 
 
 def analyze_target(
@@ -26,9 +27,9 @@ def analyze_target(
         if column_name == target_column
     ]
     if not matching_columns:
-        raise ValueError(f"Target column {target_column!r} does not exist.")
+        raise UserInputError(f"Target column {target_column!r} does not exist.")
     if len(matching_columns) > 1:
-        raise ValueError(f"Target column {target_column!r} is ambiguous.")
+        raise UserInputError(f"Target column {target_column!r} is ambiguous.")
 
     target = df.iloc[:, matching_columns[0]]
     labelled_target = target.dropna()

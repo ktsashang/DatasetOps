@@ -13,10 +13,12 @@ from sklearn.metrics import balanced_accuracy_score, r2_score
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
+from services.errors import UserInputError
 from services.model_trainer import (
     RANDOM_SEED,
     _build_pipeline,
     _scores,
+    describe_training,
     prepare_training_data,
     split_data,
 )
@@ -40,7 +42,7 @@ def _forest_settings(training_rows: int) -> dict[str, Any]:
     on any number of cores.
     """
     if training_rows < 1:
-        raise ValueError("Cannot train: at least 1 training row is needed.")
+        raise UserInputError("Cannot train: at least 1 training row is needed.")
     return {
         "n_estimators": 100,
         "min_samples_leaf": 5,
@@ -181,7 +183,6 @@ def compare_models(
         "best_model": best,
         "test_metrics": metrics,
         "simple_guess_metrics": guess_metrics,
-        "features_used": [str(name) for name in prepared["used"]],
-        "excluded_columns": prepared["excluded"],
+        **describe_training(prepared),
         "warnings": warnings,
     }

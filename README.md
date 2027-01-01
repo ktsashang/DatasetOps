@@ -36,6 +36,52 @@ python -m uvicorn main:app
 Open the interactive API documentation at
 [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
 
+## Saved datasets, runs and models
+
+The app remembers datasets, training runs and models between visits. Descriptions are
+in a database. The CSV and model files stay on disk in `backend/datasets/` and
+`backend/models/`, under generated names. Git ignores all of them.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /datasets`, `GET /datasets` | Save a CSV, or list the saved ones |
+| `GET /datasets/{id}`, `DELETE /datasets/{id}` | View or delete a dataset |
+| `POST /datasets/{id}/plan`, `/train-baseline`, `/compare-models`, `/save-model` | Same as the endpoints that take a file |
+| `GET /runs`, `GET /runs/{id}` | List the training history, or view one run |
+| `GET /models`, `DELETE /models/{id}` | List or delete models |
+
+- **Datasets** are only kept if you save them, with "Save dataset" on the web page or
+  `POST /datasets`. The exact bytes are stored, so training by ID gives the same result
+  as uploading the file again.
+- **Runs** are recorded for `train-baseline`, `compare-models` and `save-model`, also
+  for files that are not saved. A run has the chosen and left-out columns, date formats,
+  settings, scores and warnings. Failed runs have an error message. Neither the history
+  nor the log contains rows from your data.
+- **Deleting** a dataset or model removes its file, but keeps the run history. Nothing
+  is ever deleted automatically.
+- **Older models**, saved before there was a database, still predict by their ID. They
+  are listed by date and size only, because the app does not open a model to list it.
+
+There are no user accounts. Anyone who can reach the server can see and delete
+everything, so do not put it on a public network.
+
+### Database
+
+Without any settings, the app uses the SQLite file `backend/datasetops.db`. To use
+PostgreSQL, set `DATABASE_URL` before you start the app, and never commit it:
+
+```bash
+export DATABASE_URL="postgresql://user:password@localhost/datasetops"
+```
+
+Migrations run when the app starts. If one fails, the app stops with an error and
+changes nothing. After changing a table in `services/database.py`, create a migration
+from `backend/` and check it before you use it:
+
+```bash
+alembic revision --autogenerate -m "describe the change"
+```
+
 ## Identifier handling
 
 A column needs identifier review if the quality analyzer flags it **or** its

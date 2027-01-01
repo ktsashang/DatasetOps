@@ -1,15 +1,32 @@
+import logging
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from fastapi.responses import FileResponse, JSONResponse
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from services import database
 from services.csv_service import (
     CSVFileTooLargeError,
     CSVServiceError,
+    ParsedCSVUpload,
     read_csv_upload,
+    receive_csv_upload,
 )
+from services.dataset_store import (
+    DatasetNotFoundError,
+    delete_dataset,
+    list_datasets,
+    read_dataset,
+    save_dataset,
+    view_dataset,
+)
+from services.errors import describe_error
+from services.model_store import delete_model, list_models
 from services.column_profiler import profile_columns
 from services.dataset_summary import summarize_dataset
 from services.advanced_quality_analyzer import analyze_advanced_quality
@@ -24,6 +41,13 @@ from services.duplicate_handler import (
 from services.target_analyzer import analyze_target
 from services.model_trainer import NoUsableColumnsError, train_baseline_model
 from services.model_comparer import compare_models
+from services.run_store import (
+    RunNotFoundError,
+    UnexpectedTrainingError,
+    list_runs,
+    train_and_record,
+    view_run,
+)
 from services.training_planner import describe_columns, plan_training
 from services.predictor import (
     ModelNotFoundError,
@@ -36,11 +60,56 @@ TaskType = Literal["classification", "regression"]
 # One form field per column name, so a name may contain commas.
 ColumnNames = Annotated[list[str] | None, Form()]
 
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def prepare_database(_: FastAPI) -> AsyncIterator[None]:
+    """Apply migrations before the first request. An error stops the app."""
+    await run_in_threadpool(database.run_migrations)
+    yield
+    await run_in_threadpool(database.close_engine)
+
+
 app = FastAPI(
     title="DatasetOps API",
     description="Agentic AI Development Workspace",
-    version="0.2.0"
+    version="0.2.0",
+    lifespan=prepare_database,
 )
+
+
+@app.middleware("http")
+async def hide_unexpected_errors(request: Request, call_next: Callable) -> Response:
+    """Log where an unexpected error happened, but not its message.
+
+    The web server would otherwise print the message, which can quote cell values.
+    """
+    try:
+        return await call_next(request)
+    except Exception as error:
+        logger.error("Request failed: %s", describe_error(error))
+        return JSONResponse({"detail": "The server had an unexpected error."}, status_code=500)
+
+
+@app.exception_handler(DatasetNotFoundError)
+@app.exception_handler(RunNotFoundError)
+@app.exception_handler(ModelNotFoundError)
+def not_found(_: Request, error: Exception) -> JSONResponse:
+    """Answer requests for something that does not exist or was deleted."""
+    return JSONResponse({"detail": str(error)}, status_code=404)
+
+
+@app.exception_handler(database.SQLAlchemyError)
+@app.exception_handler(OSError)
+def storage_failed(_: Request, error: Exception) -> JSONResponse:
+    """Answer when the database or disk fails. The log never gets the message,
+    because it could contain user data."""
+    logger.error("Storage failed: %s", describe_error(error))
+    return JSONResponse(
+        {"detail": "The server could not read or save its data. Please try again."},
+        status_code=500,
+    )
 
 @app.get("/")
 def home():
@@ -291,32 +360,41 @@ async def analyze_uploaded_dataset_target(
     }
 
 
-@app.post("/datasets/plan", tags=["Datasets"])
-async def plan_uploaded_dataset_training(
-    file: UploadFile = File(...),
-    target_column: str = Form(...),
-    task_type: TaskType | None = Form(default=None),
-    include_columns: ColumnNames = None,
-    exclude_columns: ColumnNames = None,
-):
+@dataclass
+class TrainingChoices:
+    """The form fields that the plan and every training endpoint share."""
+
+    target_column: Annotated[str, Form()]
+    task_type: Annotated[TaskType | None, Form()] = None
+    include_columns: ColumnNames = None
+    exclude_columns: ColumnNames = None
+
+    def as_arguments(self) -> tuple[Any, ...]:
+        """Return the choices in the order that the services expect."""
+        return self.target_column, self.task_type, self.include_columns, self.exclude_columns
+
+
+Choices = Annotated[TrainingChoices, Depends()]
+
+
+async def read_upload(file: UploadFile) -> ParsedCSVUpload:
+    """Parse an uploaded file, or answer with the matching HTTP error."""
     try:
-        parsed_upload = await read_csv_upload(file)
+        return await read_csv_upload(file)
     except CSVServiceError as error:
         raise csv_http_error(error) from error
 
+
+async def make_plan(csv_file: ParsedCSVUpload, choices: TrainingChoices) -> Any:
+    """Plan the training of an uploaded or saved dataset."""
     try:
         plan = await run_in_threadpool(
-            plan_training,
-            parsed_upload.dataframe,
-            target_column,
-            task_type,
-            include_columns,
-            exclude_columns,
+            plan_training, csv_file.dataframe, *choices.as_arguments()
         )
     except NoUsableColumnsError as error:
         # The user may still include a column, so the page needs the full list.
         columns = await run_in_threadpool(
-            describe_columns, parsed_upload.dataframe, error.decisions
+            describe_columns, csv_file.dataframe, error.decisions
         )
         return JSONResponse({"detail": str(error), "columns": columns}, status_code=400)
     except ValueError as error:
@@ -324,101 +402,162 @@ async def plan_uploaded_dataset_training(
 
     return {
         "message": "Training plan created.",
-        "filename": parsed_upload.filename,
+        "filename": csv_file.filename,
         "plan": plan,
     }
 
 
-@app.post("/datasets/train-baseline", tags=["Datasets"])
-async def train_uploaded_dataset_baseline(
-    file: UploadFile = File(...),
-    target_column: str = Form(...),
-    task_type: TaskType | None = Form(default=None),
-    include_columns: ColumnNames = None,
-    exclude_columns: ColumnNames = None,
-):
+async def run_training(
+    train: Callable[..., dict],
+    kind: str,
+    csv_file: ParsedCSVUpload,
+    choices: TrainingChoices,
+    dataset_id: str | None = None,
+) -> dict:
+    """Train in a thread and record the run."""
     try:
-        parsed_upload = await read_csv_upload(file)
-    except CSVServiceError as error:
-        raise csv_http_error(error) from error
-
-    try:
-        training = await run_in_threadpool(
-            train_baseline_model,
-            parsed_upload.dataframe,
-            target_column,
-            task_type,
-            include_columns,
-            exclude_columns,
+        return await run_in_threadpool(
+            train_and_record,
+            train,
+            csv_file.dataframe,
+            *choices.as_arguments(),
+            kind=kind,
+            dataset_name=csv_file.filename,
+            dataset_id=dataset_id,
         )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    except UnexpectedTrainingError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
+
+async def train_baseline(
+    csv_file: ParsedCSVUpload, choices: TrainingChoices, dataset_id: str | None = None
+) -> dict:
+    """Train the baseline on an uploaded or saved dataset."""
+    training = await run_training(
+        train_baseline_model, "baseline", csv_file, choices, dataset_id
+    )
     return {
         "message": "Baseline model trained.",
-        "filename": parsed_upload.filename,
+        "filename": csv_file.filename,
         "training": training,
     }
 
 
-@app.post("/datasets/compare-models", tags=["Datasets"])
-async def compare_uploaded_dataset_models(
-    file: UploadFile = File(...),
-    target_column: str = Form(...),
-    task_type: TaskType | None = Form(default=None),
-    include_columns: ColumnNames = None,
-    exclude_columns: ColumnNames = None,
-):
-    try:
-        parsed_upload = await read_csv_upload(file)
-    except CSVServiceError as error:
-        raise csv_http_error(error) from error
-
-    try:
-        comparison = await run_in_threadpool(
-            compare_models,
-            parsed_upload.dataframe,
-            target_column,
-            task_type,
-            include_columns,
-            exclude_columns,
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-
+async def compare(
+    csv_file: ParsedCSVUpload, choices: TrainingChoices, dataset_id: str | None = None
+) -> dict:
+    """Compare models on an uploaded or saved dataset."""
+    comparison = await run_training(
+        compare_models, "compare", csv_file, choices, dataset_id
+    )
     return {
         "message": "Models compared.",
-        "filename": parsed_upload.filename,
+        "filename": csv_file.filename,
         "comparison": comparison,
     }
 
 
+async def save_model(
+    csv_file: ParsedCSVUpload, choices: TrainingChoices, dataset_id: str | None = None
+) -> dict:
+    """Save the best model for an uploaded or saved dataset."""
+    saved_model = await run_training(
+        save_best_model, "save", csv_file, choices, dataset_id
+    )
+    return {"message": "Model saved.", "saved_model": saved_model}
+
+
+@app.post("/datasets/plan", tags=["Datasets"])
+async def plan_uploaded_dataset_training(choices: Choices, file: UploadFile = File(...)):
+    return await make_plan(await read_upload(file), choices)
+
+
+@app.post("/datasets/train-baseline", tags=["Datasets"])
+async def train_uploaded_dataset_baseline(choices: Choices, file: UploadFile = File(...)):
+    return await train_baseline(await read_upload(file), choices)
+
+
+@app.post("/datasets/compare-models", tags=["Datasets"])
+async def compare_uploaded_dataset_models(choices: Choices, file: UploadFile = File(...)):
+    return await compare(await read_upload(file), choices)
+
+
 @app.post("/datasets/save-model", tags=["Models"])
-async def save_uploaded_dataset_model(
-    file: UploadFile = File(...),
-    target_column: str = Form(...),
-    task_type: TaskType | None = Form(default=None),
-    include_columns: ColumnNames = None,
-    exclude_columns: ColumnNames = None,
-):
+async def save_uploaded_dataset_model(choices: Choices, file: UploadFile = File(...)):
+    return await save_model(await read_upload(file), choices)
+
+
+@app.post("/datasets", status_code=201, tags=["Saved datasets"])
+async def upload_dataset(file: UploadFile = File(...)):
     try:
-        parsed_upload = await read_csv_upload(file)
+        filename, contents = await receive_csv_upload(file)
+        dataset = await run_in_threadpool(save_dataset, contents, filename)
     except CSVServiceError as error:
         raise csv_http_error(error) from error
 
-    try:
-        saved_model = await run_in_threadpool(
-            save_best_model,
-            parsed_upload.dataframe,
-            target_column,
-            task_type,
-            include_columns,
-            exclude_columns,
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {"message": "Dataset saved.", "dataset": dataset}
 
-    return {"message": "Model saved.", "saved_model": saved_model}
+
+@app.get("/datasets", tags=["Saved datasets"])
+async def get_datasets():
+    return {"datasets": await run_in_threadpool(list_datasets)}
+
+
+@app.get("/datasets/{dataset_id}", tags=["Saved datasets"])
+async def get_dataset(dataset_id: str):
+    return {"dataset": await run_in_threadpool(view_dataset, dataset_id)}
+
+
+@app.delete("/datasets/{dataset_id}", tags=["Saved datasets"])
+async def remove_dataset(dataset_id: str):
+    await run_in_threadpool(delete_dataset, dataset_id)
+    return {"message": "Dataset deleted. Its run history is kept."}
+
+
+@app.post("/datasets/{dataset_id}/plan", tags=["Saved datasets"])
+async def plan_saved_dataset_training(dataset_id: str, choices: Choices):
+    return await make_plan(await run_in_threadpool(read_dataset, dataset_id), choices)
+
+
+@app.post("/datasets/{dataset_id}/train-baseline", tags=["Saved datasets"])
+async def train_saved_dataset_baseline(dataset_id: str, choices: Choices):
+    csv_file = await run_in_threadpool(read_dataset, dataset_id)
+    return await train_baseline(csv_file, choices, dataset_id)
+
+
+@app.post("/datasets/{dataset_id}/compare-models", tags=["Saved datasets"])
+async def compare_saved_dataset_models(dataset_id: str, choices: Choices):
+    csv_file = await run_in_threadpool(read_dataset, dataset_id)
+    return await compare(csv_file, choices, dataset_id)
+
+
+@app.post("/datasets/{dataset_id}/save-model", tags=["Saved datasets"])
+async def save_saved_dataset_model(dataset_id: str, choices: Choices):
+    csv_file = await run_in_threadpool(read_dataset, dataset_id)
+    return await save_model(csv_file, choices, dataset_id)
+
+
+@app.get("/runs", tags=["Runs"])
+async def get_runs():
+    return {"runs": await run_in_threadpool(list_runs)}
+
+
+@app.get("/runs/{run_id}", tags=["Runs"])
+async def get_run(run_id: str):
+    return {"run": await run_in_threadpool(view_run, run_id)}
+
+
+@app.get("/models", tags=["Models"])
+async def get_models():
+    return {"models": await run_in_threadpool(list_models)}
+
+
+@app.delete("/models/{model_id}", tags=["Models"])
+async def remove_model(model_id: str):
+    await run_in_threadpool(delete_model, model_id)
+    return {"message": "Model deleted. Its run history is kept."}
 
 
 @app.post("/datasets/predict", tags=["Models"])

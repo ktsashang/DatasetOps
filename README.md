@@ -110,8 +110,8 @@ in one column. Downloaded files always use commas.
 
 In a semicolon file, `57,690` can mean 57.69 or 57690. Columns with such numbers are
 never converted. They stay text, which usually leaves them out of training, and a
-warning asks you to save the file with decimal points. Prediction refuses them in a
-number column. Comma and tab files read `57,690` as 57690.
+warning asks you to save the file with decimal points. A target with such numbers is
+refused, and prediction refuses them in a number column. Comma and tab files read `57,690` as 57690.
 
 ## Dates
 

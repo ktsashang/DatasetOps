@@ -239,11 +239,38 @@ def test_a_removed_comma_number_column_gives_no_warning():
 
 def test_a_target_with_comma_numbers_explains_the_problem():
     unclear = post("plan", price_file(), target_column="price")
-    few, _ = plan_of(price_file(prices=["1,5", "2,5"] * 100), target_column="price")
 
     assert unclear.status_code == 400
     assert COMMA_HINT in unclear.json()["detail"]
-    assert any(text.startswith("price:") and COMMA_HINT in text for text in few["warnings"])
+
+
+@pytest.mark.parametrize("task_type", [None, "classification", "regression"])
+@pytest.mark.parametrize("path", ["plan", "train-baseline", "compare-models", "save-model"])
+@pytest.mark.parametrize("prices", [["1,50", "2,25", "3,75", "2"] * 50, None])
+def test_a_target_with_comma_numbers_is_always_refused(model_folder, prices, path, task_type):
+    """A few different prices must not silently become categories."""
+    fields = {"target_column": "price"} | ({"task_type": task_type} if task_type else {})
+
+    response = post(path, price_file(prices=prices), **fields)
+
+    assert response.status_code == 400
+    assert "price has numbers with commas" in response.json()["detail"]
+    assert COMMA_HINT in response.json()["detail"]
+    assert list(model_folder.iterdir()) == []
+
+
+@pytest.mark.parametrize("delimiter, values", [
+    (";", ["Chennai, India", "Pune, India"]), (",", ["Chennai, India", "Pune, India"]),
+    (",", ["1,50", "2,25"]),
+])
+def test_text_targets_and_comma_files_still_train(delimiter, values):
+    text = price_file(delimiter, prices=values * 100)
+
+    plan, _ = plan_of(text, target_column="price")
+
+    assert plan["task_type"] == "classification"
+    assert not any(COMMA_HINT in warning for warning in plan["warnings"])
+    assert post("train-baseline", text, target_column="price").status_code == 200
 
 
 def test_error_without_usable_columns_mentions_the_comma_numbers():

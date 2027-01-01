@@ -428,16 +428,13 @@ def select_features(
             "date_format": None,
         }
         decisions.append(decision)
+        if name == target_column:
+            continue
+
         original = data[name]
         comma_warning = None
         if unclear_commas and is_comma_number_column(original):
             comma_warning = f"{name}: {COMMA_NUMBER_ADVICE}"
-        if name == target_column:
-            if comma_warning:
-                general_warnings.append(comma_warning)
-                warnings.append(comma_warning)
-            continue
-
         # Commas that are unclear must never be read as thousands.
         column, correction, date_format = (
             (original, None, None) if comma_warning else _correct_column_type(name, original)
@@ -538,16 +535,14 @@ def prepare_training_data(
         )
     if df.columns.duplicated().any():
         raise ValueError("Column names must be unique.")
-    try:
-        task_type = _choose_task_type(df, target_column, task_type)
-    except ValueError as error:
-        if (
-            target_column in df.columns
-            and has_unclear_commas(df)
-            and is_comma_number_column(df[target_column])
-        ):
-            raise ValueError(f"{error} {target_column} {COMMA_NUMBER_ADVICE}") from error
-        raise
+    # A few different prices would otherwise be trained as categories.
+    if (
+        target_column in df.columns
+        and has_unclear_commas(df)
+        and is_comma_number_column(df[target_column])
+    ):
+        raise ValueError(f"Cannot train: the target {target_column} {COMMA_NUMBER_ADVICE}")
+    task_type = _choose_task_type(df, target_column, task_type)
 
     labels = df[target_column].dropna()
     if len(labels) < MIN_LABELLED_ROWS:

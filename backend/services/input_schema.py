@@ -34,9 +34,10 @@ def build_input_schema(prepared: dict, target_column: str) -> dict[str, Any]:
         # Pandas already removed the zeros of these codes in training.
         "codes_without_zeros": list(prepared["codes"]),
         "messy_numbers": list(prepared["messy_numbers"]),
+        "dates": dict(prepared["dates"]),
     }
     return {
-        **{key: names for key, names in corrections.items() if names},
+        **{key: columns for key, columns in corrections.items() if columns},
         "features": list(prepared["used"]),
         "dtypes": {name: str(data[name].dtype) for name in prepared["used"]},
         "numeric": list(prepared["numeric"]),

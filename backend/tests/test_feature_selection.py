@@ -73,6 +73,14 @@ def test_a_few_unique_uuids_are_excluded_too():
     assert column["role"] == "identifier"
 
 
+def test_uuids_with_one_repeat_stay_excluded_and_cannot_be_included():
+    """31 UUIDs with 30 different values: too many to be categories."""
+    column, warnings = plan_column("reference", uuids(30) + uuids(1) + [None] * (ROWS - 31))
+
+    assert (column["role"], column["used"], column["can_change"]) == ("identifier", False, False)
+    assert warnings == []
+
+
 # Rule b: identifier names, and the two-value exception
 
 @pytest.mark.parametrize("values", [
@@ -145,7 +153,7 @@ def test_ordinary_free_text_does_not_mention_codes():
 
 @pytest.mark.parametrize("name, values, role", [
     ("country", ["India"] * ROWS, "constant"),
-    ("joined", pd.date_range("2024-01-01", periods=ROWS).astype(str), "date"),
+    ("slot", [f"{number % 24:02d}:{number % 60:02d}" for number in range(ROWS)], "time"),
     ("Unnamed: 0", range(ROWS), "row_numbers"),
 ])
 def test_older_exclusions_are_unchanged(name, values, role):
@@ -257,10 +265,10 @@ def mixed_data():
     )
 
 
-USED = ["spend", "shop", "id_verified", "position", "zip_code"]
+USED = ["spend", "shop", "id_verified", "position", "joined", "zip_code"]
 EXCLUDED = {
     "reference": "identifier", "customer_id": "identifier", "ticket_code": "free_text",
-    "joined": "date", "country": "constant",
+    "country": "constant",
 }
 
 

@@ -32,7 +32,7 @@ def test_every_column_gets_a_role_in_file_order():
         ("city", "category", True),
         ("monthly_spend", "number", True),
         ("churn", "target", False),
-        ("joined", "date", False),
+        ("joined", "date", True),
         ("country", "constant", False),
         ("note", "free_text", False),
         ("Unnamed: 8", "row_numbers", False),

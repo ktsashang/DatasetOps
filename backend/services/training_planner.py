@@ -9,6 +9,7 @@ from typing import Any
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
+from services.date_features import DATE_PARTS, DateParts, date_format_label
 from services.model_comparer import SELECTION_SCORES, _candidates
 from services.model_trainer import _build_pipeline, prepare_training_data
 
@@ -31,15 +32,22 @@ SCORE_DESCRIPTIONS = {
 
 def _describe_step(step: Any) -> str:
     """Return a plain description of one scikit-learn preparation step."""
+    if isinstance(step, DateParts):
+        return (
+            f"Read as {date_format_label(step.date_format)} and split into year, month, "
+            "day and weekday."
+        )
     name = type(step).__name__
     if name == "SimpleImputer":
         name = f"{name}:{step.strategy}"
     return STEP_DESCRIPTIONS[name]
 
 
-def _preparation_steps(numeric: list, categorical: list) -> dict[Any, list[str]]:
+def _preparation_steps(prepared: dict) -> dict[Any, list[str]]:
     """Read the steps for each column from the pipeline that training builds."""
-    pipeline = _build_pipeline("passthrough", numeric, categorical)
+    pipeline = _build_pipeline(
+        "passthrough", prepared["numeric"], prepared["categorical"], prepared["dates"]
+    )
     return {
         column: [_describe_step(step) for step in steps.named_steps.values()]
         for _, steps, columns in pipeline.named_steps["prepare"].transformers
@@ -47,9 +55,16 @@ def _preparation_steps(numeric: list, categorical: list) -> dict[Any, list[str]]
     }
 
 
-def _plan_columns(df: pd.DataFrame, prepared: dict) -> list[dict]:
-    """Return what select_features decided for every column, in file order."""
-    steps = _preparation_steps(prepared["numeric"], prepared["categorical"])
+def describe_columns(
+    df: pd.DataFrame,
+    decisions: list[dict],
+    steps: dict[Any, list[str]] | None = None,
+) -> list[dict]:
+    """Return what select_features decided for every column, in file order.
+
+    Leave out ``steps`` when no column is used, so nothing is prepared.
+    """
+    steps = steps or {}
     return [
         {
             "column_name": str(decision["column_name"]),
@@ -64,7 +79,7 @@ def _plan_columns(df: pd.DataFrame, prepared: dict) -> list[dict]:
             "missing_count": int(df[decision["column_name"]].isna().sum()),
             "steps": steps.get(decision["column_name"], []),
         }
-        for decision in prepared["columns"]
+        for decision in decisions
     ]
 
 
@@ -121,8 +136,10 @@ def plan_training(
     chosen_type, target = prepared["task_type"], prepared["target"]
     features, categorical = prepared["features"], prepared["categorical"]
     labelled_rows, rows = len(prepared["data"]), len(target)
-    inputs = len(prepared["numeric"]) + sum(
-        int(features[name].nunique()) for name in categorical
+    inputs = (
+        len(prepared["numeric"])
+        + len(DATE_PARTS) * len(prepared["dates"])
+        + sum(int(features[name].nunique()) for name in categorical)
     )
 
     warnings = []
@@ -152,7 +169,7 @@ def plan_training(
         ),
         "labelled_rows": labelled_rows,
         "model_inputs": inputs,
-        "columns": _plan_columns(df, prepared),
+        "columns": describe_columns(df, prepared["columns"], _preparation_steps(prepared)),
         "models": _rank_models(chosen_type, rows, inputs),
         "model_note": (
             "The order is a starting guess. Training compares all of these "

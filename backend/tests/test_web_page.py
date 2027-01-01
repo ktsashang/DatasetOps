@@ -38,3 +38,10 @@ def test_page_uses_the_plan_fields_and_never_reads_reason_texts():
     for field in ("can_change", "user_choice", "blocked_reason", "general_warnings"):
         assert f".{field}" in page
     assert "plan.warnings" not in page
+
+
+def test_page_shows_the_columns_of_a_failed_plan_and_the_date_formats():
+    page = TestClient(app).get("/app").text
+
+    assert "error.columns" in page
+    assert "result.date_formats" in page and "read as" in page

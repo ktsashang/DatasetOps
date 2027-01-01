@@ -94,8 +94,8 @@ def test_identifiers_and_row_numbers_can_be_included_with_one_warning(name, valu
 @pytest.mark.parametrize("name, values, message", [
     ("reference", uuids(ROWS), "Too many different text values"),
     ("ticket_code", [f"AB{number}" for number in range(ROWS)], "Too many different text values"),
-    ("event_id", pd.date_range("2024-01-01", periods=ROWS).astype(str), "Dates need"),
-    ("joined", pd.date_range("2024-01-01", periods=ROWS).astype(str), "Dates need"),
+    ("event_id", [f"{number % 24:02d}:{number % 60:02d}" for number in range(ROWS)], "times"),
+    ("slot", [f"{number % 24:02d}:{number % 60:02d}" for number in range(ROWS)], "times"),
     ("country", ["India"] * ROWS, "only one value"),
     ("client_id", [None] * ROWS, "only one value"),
 ])
@@ -244,7 +244,7 @@ def test_general_warnings_leave_out_only_the_reviews():
 def test_all_operations_use_the_same_choices_and_prediction_needs_only_them():
     df = mixed_data()
     choices = {"include_columns": ["customer_id"], "exclude_columns": ["shop", "zip_code"]}
-    expected = ["spend", "customer_id", "id_verified", "position"]
+    expected = ["spend", "customer_id", "id_verified", "position", "joined"]
 
     bodies = {path: post(path, df, **choices).json() for path in OPERATIONS}
 

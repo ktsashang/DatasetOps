@@ -119,6 +119,7 @@ def compare_models(
     )
     task_type = prepared["task_type"]
     numeric, categorical = prepared["numeric"], prepared["categorical"]
+    dates = prepared["dates"]
     x_train, x_test, y_train, y_test = split_data(prepared)
 
     score_name = SELECTION_SCORES[task_type]
@@ -133,7 +134,7 @@ def compare_models(
     leaderboard, answers = [], {name: [] for name in models}
     for name, model in models.items():
         results = cross_val_score(
-            _build_pipeline(model, numeric, categorical),
+            _build_pipeline(model, numeric, categorical, dates),
             x_train,
             y_train,
             cv=splitter,
@@ -154,7 +155,7 @@ def compare_models(
         best = "simple_guess"
 
     def test_scores(name):
-        pipeline = _build_pipeline(models[name], numeric, categorical)
+        pipeline = _build_pipeline(models[name], numeric, categorical, dates)
         pipeline.fit(x_train, y_train)
         return _scores(task_type, y_test, pipeline.predict(x_test))
 

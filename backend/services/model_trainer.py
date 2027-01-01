@@ -64,6 +64,16 @@ REVIEW_REASONS = {
     ),
     "row_numbers": "Looks like row numbers. Remove it if it is not a real measurement.",
 }
+INCLUDED_REASONS = {
+    "identifier": (
+        "You included this column, but it looks like an identifier. A model can memorize "
+        "identifiers instead of learning a pattern."
+    ),
+    "row_numbers": (
+        "You included this column, but it looks like row numbers. They rarely help with new rows."
+    ),
+}
+USER_EXCLUDED_REASON = "You left this column out."
 
 
 def _is_number_column(column):
@@ -90,25 +100,32 @@ def _looks_like_row_numbers(column):
     )
 
 
-def _find_exclusion(name, column, assessment):
-    """Return the role and reason for leaving a column out, or None to keep it.
+def _find_identifier_exclusion(name, column, assessment):
+    """Return the role and reason if a column only tells rows apart, or None.
 
-    ``assessment`` is the profiler's opinion. The first rule that fits decides.
+    ``assessment`` is the profiler's opinion. A user may overrule this check.
     """
-    values = column.dropna()
-    distinct = values.nunique()
     has_id_name = has_identifier_name_hint(name)
     # A yes/no column such as id_verified cannot tell rows apart.
-    if has_id_name and distinct > 2:
+    if has_id_name and column.nunique() > 2:
         return "identifier", EXCLUSION_REASONS["identifier"]
     # Without an identifier name, the profiler is only this certain about UUIDs.
     if assessment["status"] == "likely" and not has_id_name:
         return "identifier", UUID_REASON
-
-    role = None
     if is_unnamed_column(name) and _has_unique_whole_numbers(column):
-        role = "row_numbers"
-    elif distinct <= 1:
+        return "row_numbers", EXCLUSION_REASONS["row_numbers"]
+    return None
+
+
+def _find_fixed_exclusion(column):
+    """Return the role and reason if training cannot use a column, or None.
+
+    Nobody can overrule this check.
+    """
+    values = column.dropna()
+    distinct = values.nunique()
+    role = None
+    if distinct <= 1:
         role = "constant"
     elif is_datetime_column(column, infer_dtype(column, skipna=True)):
         role = "date"
@@ -288,18 +305,50 @@ def _find_copies(features, target, numeric):
     return copies
 
 
-def select_features(df: pd.DataFrame, target_column: str) -> dict:
+def _check_choices(df, target_column, include_columns, exclude_columns):
+    """Return the user's two lists as sets. Raise ValueError if they make no sense.
+
+    Forms send an empty field as "", so that is ignored. Every other name must
+    match a column exactly.
+    """
+    included, excluded = (
+        {name for name in names or [] if name != ""}
+        for names in (include_columns, exclude_columns)
+    )
+    unknown = sorted(str(name) for name in (included | excluded) - set(df.columns))
+    if unknown:
+        raise ValueError(f"Unknown column(s): {', '.join(unknown)}.")
+    if target_column in included | excluded:
+        raise ValueError(f"{target_column} is the target, so it cannot be included or excluded.")
+    both = sorted(str(name) for name in included & excluded)
+    if both:
+        raise ValueError(f"Column(s) in both the included and excluded list: {', '.join(both)}.")
+    return included, excluded
+
+
+def select_features(
+    df: pd.DataFrame,
+    target_column: str,
+    include_columns: list[str] | None = None,
+    exclude_columns: list[str] | None = None,
+) -> dict:
     """Decide which columns training uses. This is the only place that decides.
+
+    ``include_columns`` can only bring back identifiers and row numbers, and only
+    if they pass every other check. ``exclude_columns`` can remove any column.
+    Choices that match the recommendation change nothing.
 
     Column names must be unique. Returns the rows that have a target, with
     corrected column types, as "data", one decision per column in file order as
-    "columns", and "warnings". Nothing is filled or fitted, and ``df`` is never
-    changed.
+    "columns", and "warnings". "general_warnings" has the same warnings without
+    the reviews, which every decision already holds. Nothing is filled or fitted,
+    and ``df`` is never changed.
     """
+    included, excluded = _check_choices(df, target_column, include_columns, exclude_columns)
     has_target = df[target_column].notna()
     # A copy, because corrected columns replace the original ones below.
     data = df[has_target].copy()
-    decisions, warnings = [], []
+    decisions, warnings, general_warnings, refused = [], [], [], []
     for name in df.columns:
         decision = {
             "column_name": name,
@@ -308,6 +357,9 @@ def select_features(df: pd.DataFrame, target_column: str) -> dict:
             "reason": "This is the column to predict.",
             "needs_review": False,
             "review_reason": None,
+            "can_change": False,
+            "blocked_reason": None,
+            "user_choice": None,
             "correction": None,
         }
         decisions.append(decision)
@@ -324,35 +376,62 @@ def select_features(df: pd.DataFrame, target_column: str) -> dict:
         known_name = name if column.nunique() > 2 else None
         assessment = assess_identifier(known_name, all_rows)
 
-        exclusion = _find_exclusion(name, column, assessment)
-        if exclusion:
-            decision["role"], decision["reason"] = exclusion
+        identifier = _find_identifier_exclusion(name, column, assessment)
+        fixed = _find_fixed_exclusion(column)
+        decision["can_change"] = fixed is None
+        if fixed:
+            decision["blocked_reason"] = fixed[1]
+            if name in included:
+                refused.append(f"Cannot include {name}. {fixed[1]}")
+        if fixed or (identifier and name not in included):
+            decision["role"], decision["reason"] = identifier or fixed
+            continue
+        if name in excluded:
+            decision["role"], decision["reason"] = "user_excluded", USER_EXCLUDED_REASON
+            decision["user_choice"] = "excluded"
             continue
         decision["role"], decision["reason"] = _describe_feature(column, correction)
         decision["used"] = True
         decision["correction"] = correction
 
+        problems = []
         bad_cells = column.isna() & original.notna()
         if bad_cells.any():
             position = np.flatnonzero(has_target)[bad_cells.argmax()]
-            warnings.append(
+            problems.append(
                 f"{name}: {int(bad_cells.sum())} cell(s) are not numbers and are treated "
                 f"as blank. The first is in data row {position + 1}."
             )
         if is_numeric_dtype(column) and (infinite := int(np.isinf(column).sum())):
-            warnings.append(f"{name}: {infinite} infinite value(s) are treated as blank.")
-        review_reason = _find_review_reason(all_rows, assessment)
+            problems.append(f"{name}: {infinite} infinite value(s) are treated as blank.")
+        general_warnings += problems
+        warnings += problems
+
+        if identifier:
+            decision["user_choice"] = "included"
+            review_reason = INCLUDED_REASONS[identifier[0]]
+        else:
+            review_reason = _find_review_reason(all_rows, assessment)
         if review_reason:
             decision["needs_review"] = True
             decision["review_reason"] = review_reason
             warnings.append(f"{name}: {review_reason[0].lower()}{review_reason[1:]}")
-    return {"data": data, "columns": decisions, "warnings": warnings}
+    if refused:
+        raise ValueError(" ".join(refused))
+    return {
+        "data": data,
+        "columns": decisions,
+        "warnings": warnings,
+        "general_warnings": general_warnings,
+    }
 
 
 def prepare_training_data(
     df: pd.DataFrame,
     target_column: str,
     task_type: str | None = None,
+    include_columns: list[str] | None = None,
+    exclude_columns: list[str] | None = None,
 ) -> dict:
     """Check the data and choose features. Nothing is filled or fitted here."""
     complex_columns = [
@@ -388,8 +467,8 @@ def prepare_training_data(
         if target.abs().max() > MAX_TARGET_SIZE:
             raise ValueError("Cannot train: the target contains numbers that are too large.")
 
-    selection = select_features(df, target_column)
-    data, warnings = selection["data"], selection["warnings"]
+    selection = select_features(df, target_column, include_columns, exclude_columns)
+    data, later_warnings = selection["data"], []
     used = [item["column_name"] for item in selection["columns"] if item["used"]]
     excluded = [
         {"column_name": str(item["column_name"]), "role": item["role"], "reason": item["reason"]}
@@ -407,15 +486,15 @@ def prepare_training_data(
     copies = _find_copies(features, target, numeric)
     if copies is not None:
         features, target = features[~copies], target[~copies]
-        warnings.append(
+        later_warnings.append(
             f"{int(copies.sum())} row(s) are exact copies, so each is used only once. "
             "Copies would make the scores look better than they are."
         )
     elif data.duplicated().any():
-        warnings.append("Duplicate rows can make scores look better than they are.")
+        later_warnings.append("Duplicate rows can make scores look better than they are.")
     # train_test_split rounds the number of test rows up in the same way.
     if math.ceil(len(target) * TEST_SIZE) < 30:
-        warnings.append("Fewer than 30 test rows, so scores may change a lot.")
+        later_warnings.append("Fewer than 30 test rows, so scores may change a lot.")
     return {
         "task_type": task_type,
         "data": data,
@@ -428,7 +507,8 @@ def prepare_training_data(
         "used": used,
         "excluded": excluded,
         "columns": selection["columns"],
-        "warnings": warnings,
+        "warnings": selection["warnings"] + later_warnings,
+        "general_warnings": selection["general_warnings"] + later_warnings,
     }
 
 
@@ -448,9 +528,13 @@ def train_baseline_model(
     df: pd.DataFrame,
     target_column: str,
     task_type: str | None = None,
+    include_columns: list[str] | None = None,
+    exclude_columns: list[str] | None = None,
 ) -> dict:
     """Train on 80% of labelled rows and score on the other 20%."""
-    prepared = prepare_training_data(df, target_column, task_type)
+    prepared = prepare_training_data(
+        df, target_column, task_type, include_columns, exclude_columns
+    )
     task_type, data = prepared["task_type"], prepared["data"]
     numeric, categorical = prepared["numeric"], prepared["categorical"]
     used, excluded = prepared["used"], prepared["excluded"]

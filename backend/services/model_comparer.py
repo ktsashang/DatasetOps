@@ -107,12 +107,16 @@ def compare_models(
     df: pd.DataFrame,
     target_column: str,
     task_type: str | None = None,
+    include_columns: list[str] | None = None,
+    exclude_columns: list[str] | None = None,
 ) -> dict:
     """Choose a model by cross-validation on training rows only.
 
     The simple guess wins unless the best model is clearly better than it.
     """
-    prepared = prepare_training_data(df, target_column, task_type)
+    prepared = prepare_training_data(
+        df, target_column, task_type, include_columns, exclude_columns
+    )
     task_type = prepared["task_type"]
     numeric, categorical = prepared["numeric"], prepared["categorical"]
     x_train, x_test, y_train, y_test = split_data(prepared)

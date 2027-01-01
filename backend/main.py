@@ -1,7 +1,7 @@
 from pathlib import Path
 from fastapi.responses import FileResponse, JSONResponse
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -33,6 +33,8 @@ from services.predictor import (
 
 # Lets the caller correct the automatic choice; leave it out to detect it.
 TaskType = Literal["classification", "regression"]
+# One form field per column name, so a name may contain commas.
+ColumnNames = Annotated[list[str] | None, Form()]
 
 app = FastAPI(
     title="DatasetOps API",
@@ -294,6 +296,8 @@ async def plan_uploaded_dataset_training(
     file: UploadFile = File(...),
     target_column: str = Form(...),
     task_type: TaskType | None = Form(default=None),
+    include_columns: ColumnNames = None,
+    exclude_columns: ColumnNames = None,
 ):
     try:
         parsed_upload = await read_csv_upload(file)
@@ -306,6 +310,8 @@ async def plan_uploaded_dataset_training(
             parsed_upload.dataframe,
             target_column,
             task_type,
+            include_columns,
+            exclude_columns,
         )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -322,6 +328,8 @@ async def train_uploaded_dataset_baseline(
     file: UploadFile = File(...),
     target_column: str = Form(...),
     task_type: TaskType | None = Form(default=None),
+    include_columns: ColumnNames = None,
+    exclude_columns: ColumnNames = None,
 ):
     try:
         parsed_upload = await read_csv_upload(file)
@@ -334,6 +342,8 @@ async def train_uploaded_dataset_baseline(
             parsed_upload.dataframe,
             target_column,
             task_type,
+            include_columns,
+            exclude_columns,
         )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -350,6 +360,8 @@ async def compare_uploaded_dataset_models(
     file: UploadFile = File(...),
     target_column: str = Form(...),
     task_type: TaskType | None = Form(default=None),
+    include_columns: ColumnNames = None,
+    exclude_columns: ColumnNames = None,
 ):
     try:
         parsed_upload = await read_csv_upload(file)
@@ -362,6 +374,8 @@ async def compare_uploaded_dataset_models(
             parsed_upload.dataframe,
             target_column,
             task_type,
+            include_columns,
+            exclude_columns,
         )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -378,6 +392,8 @@ async def save_uploaded_dataset_model(
     file: UploadFile = File(...),
     target_column: str = Form(...),
     task_type: TaskType | None = Form(default=None),
+    include_columns: ColumnNames = None,
+    exclude_columns: ColumnNames = None,
 ):
     try:
         parsed_upload = await read_csv_upload(file)
@@ -390,6 +406,8 @@ async def save_uploaded_dataset_model(
             parsed_upload.dataframe,
             target_column,
             task_type,
+            include_columns,
+            exclude_columns,
         )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error

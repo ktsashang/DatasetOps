@@ -23,3 +23,18 @@ def test_plan_table_shows_which_columns_need_review():
 
     assert '"Needs review"' in page
     assert "c.needs_review" in page and "c.review_reason" in page
+
+
+def test_page_can_reset_or_retry_the_column_choices():
+    page = TestClient(app).get("/app").text
+
+    assert '<button id="reset" hidden>Reset to recommended</button>' in page
+    assert '<button id="retry" hidden>Try again</button>' in page
+
+
+def test_page_uses_the_plan_fields_and_never_reads_reason_texts():
+    page = TestClient(app).get("/app").text
+
+    for field in ("can_change", "user_choice", "blocked_reason", "general_warnings"):
+        assert f".{field}" in page
+    assert "plan.warnings" not in page

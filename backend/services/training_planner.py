@@ -57,6 +57,10 @@ def _plan_columns(df: pd.DataFrame, target_column: str, prepared: dict) -> list[
     for name in df.columns:
         if name == target_column:
             role, reason = "target", "This is the column to predict."
+        elif name in prepared["messy_numbers"]:
+            role, reason = "number", "Almost every value is a number."
+        elif name in prepared["codes"]:
+            role, reason = "category", "A postal code is a label, not an amount."
         elif name in steps and name in numeric:
             role, reason = "number", "Contains only numbers."
         elif name in steps:
@@ -122,15 +126,15 @@ def plan_training(
     prepared = prepare_training_data(df, target_column, task_type)
     chosen_type, target = prepared["task_type"], prepared["target"]
     features, categorical = prepared["features"], prepared["categorical"]
-    rows = len(target)
+    labelled_rows, rows = len(prepared["data"]), len(target)
     inputs = len(prepared["numeric"]) + sum(
         int(features[name].nunique()) for name in categorical
     )
 
     warnings = []
-    if rows < len(df):
+    if labelled_rows < len(df):
         warnings.append(
-            f"{len(df) - rows} row(s) have no target value and will not be used."
+            f"{len(df) - labelled_rows} row(s) have no target value and will not be used."
         )
     if chosen_type == "classification":
         smallest_share = float(target.value_counts(normalize=True).min())
@@ -152,7 +156,7 @@ def plan_training(
         "task_reason": _explain_task(
             df[target_column].dropna(), chosen_type, task_type is not None
         ),
-        "labelled_rows": rows,
+        "labelled_rows": labelled_rows,
         "model_inputs": inputs,
         "columns": _plan_columns(df, target_column, prepared),
         "models": _rank_models(chosen_type, rows, inputs),

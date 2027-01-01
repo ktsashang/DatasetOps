@@ -1,19 +1,3 @@
-def check_required_columns(df):
-    required_columns = {
-        "customer_id",
-        "age",
-        "monthly_spend",
-        "churn"
-    }
-
-    actual_columns = set(df.columns)
-
-    missing_columns = required_columns - actual_columns
-
-    return {
-        "is_valid": len(missing_columns) == 0,
-        "missing_columns": sorted(missing_columns)
-    }
 def validate_dataset(df, target_column):
     errors = []
 

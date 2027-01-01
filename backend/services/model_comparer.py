@@ -1,11 +1,15 @@
 """Compare several models fairly, then score only the winner on test rows."""
 
+import math
+from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.metrics import balanced_accuracy_score, r2_score
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
@@ -20,6 +24,11 @@ from services.model_trainer import (
 MAX_FOLDS = 5
 MAX_ROWS_PER_TREE = 40_000
 SELECTION_SCORES = {"classification": "balanced_accuracy", "regression": "r2"}
+SCORE_FUNCTIONS = {"balanced_accuracy": balanced_accuracy_score, "r2": r2_score}
+# How far above guessing a model must be. In simulations with 200 rows, about 5%
+# of models trained on noise got past these limits. Regression needs less: on
+# noise it usually scores worse than guessing, so being above it is already rare.
+MIN_STANDARD_ERRORS = {"classification": 2.0, "regression": 0.5}
 
 
 def _forest_settings(training_rows: int) -> dict[str, Any]:
@@ -63,12 +72,46 @@ def _candidates(task_type: str, training_rows: int) -> dict[str, Any]:
     }
 
 
+def _recording_scorer(score_name: str, kept: list) -> Callable:
+    """Return a scorer that also keeps the answers it scored, in fold order."""
+    def scorer(pipeline, features, actual):
+        predicted = pipeline.predict(features)
+        kept.append((actual.to_numpy(), predicted))
+        return SCORE_FUNCTIONS[score_name](actual, predicted)
+    return scorer
+
+
+def _standard_errors_above_guess(task_type: str, model_folds: list, guess_folds: list) -> float:
+    """Return how far a model is above guessing, measured in standard errors.
+
+    Every training row was predicted once by a model that had not seen it. The
+    standard error says how much the average gain could change by luck alone, so
+    a weak model still counts when enough rows support it.
+    """
+    actual, predicted = (np.concatenate(part) for part in zip(*model_folds))
+    if task_type == "classification":
+        # Balanced accuracy is the average share of correct rows per class.
+        correct = pd.Series(predicted == actual).groupby(actual).agg(["sum", "size"])
+        margin = (correct["sum"] / correct["size"]).mean() - 1 / len(correct)
+        # Adding one right and one wrong row avoids an error of 0 in tiny classes.
+        share = (correct["sum"] + 1) / (correct["size"] + 2)
+        error = math.sqrt((share * (1 - share) / correct["size"]).sum()) / len(correct)
+    else:
+        guessed = np.concatenate([answers for _, answers in guess_folds])
+        gain = (actual - guessed) ** 2 - (actual - predicted) ** 2
+        margin, error = gain.mean(), gain.std(ddof=1) / math.sqrt(len(gain))
+    return float(margin / error) if error else 0.0
+
+
 def compare_models(
     df: pd.DataFrame,
     target_column: str,
     task_type: str | None = None,
 ) -> dict:
-    """Choose a model by cross-validation on training rows only."""
+    """Choose a model by cross-validation on training rows only.
+
+    The simple guess wins unless the best model is clearly better than it.
+    """
     prepared = prepare_training_data(df, target_column, task_type)
     task_type = prepared["task_type"]
     numeric, categorical = prepared["numeric"], prepared["categorical"]
@@ -83,14 +126,14 @@ def compare_models(
         splitter = KFold(folds, shuffle=True, random_state=RANDOM_SEED)
 
     models = _candidates(task_type, len(x_train))
-    leaderboard = []
+    leaderboard, answers = [], {name: [] for name in models}
     for name, model in models.items():
         results = cross_val_score(
             _build_pipeline(model, numeric, categorical),
             x_train,
             y_train,
             cv=splitter,
-            scoring=score_name,
+            scoring=_recording_scorer(score_name, answers[name]),
             error_score="raise",
         )
         leaderboard.append({
@@ -101,17 +144,25 @@ def compare_models(
     # sorting is stable, so tied models stay in simplest-first order
     leaderboard.sort(key=lambda row: row["mean_score"], reverse=True)
     best = leaderboard[0]["model"]
+    if best != "simple_guess" and _standard_errors_above_guess(
+        task_type, answers[best], answers["simple_guess"]
+    ) < MIN_STANDARD_ERRORS[task_type]:
+        best = "simple_guess"
 
     def test_scores(name):
         pipeline = _build_pipeline(models[name], numeric, categorical)
         pipeline.fit(x_train, y_train)
         return _scores(task_type, y_test, pipeline.predict(x_test))
 
-    metrics = test_scores(best)
+    metrics, guess_metrics = test_scores(best), test_scores("simple_guess")
 
     warnings = list(prepared["warnings"])
     if best == "simple_guess":
-        warnings.append("No model was better than simple guessing.")
+        warnings.append("No model was clearly better than simple guessing.")
+    elif metrics[score_name] <= guess_metrics[score_name]:
+        warnings.append(
+            "The model was no better than simple guessing on the test rows, so do not rely on it yet."
+        )
     if metrics[score_name] >= 0.999:
         warnings.append("Near-perfect score: check for a column that reveals the answer.")
 
@@ -124,7 +175,7 @@ def compare_models(
         "leaderboard": leaderboard,
         "best_model": best,
         "test_metrics": metrics,
-        "simple_guess_metrics": test_scores("simple_guess"),
+        "simple_guess_metrics": guess_metrics,
         "features_used": [str(name) for name in prepared["used"]],
         "excluded_columns": prepared["excluded"],
         "warnings": warnings,

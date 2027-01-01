@@ -8,6 +8,25 @@ from pandas.api.types import is_integer_dtype
 from services.cleaning_recommender import recommend_missing_value_treatment
 
 
+def fill_original_text(
+    original: pd.DataFrame,
+    df: pd.DataFrame,
+    cleaned_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Put the filled values into the original text and change nothing else.
+
+    Writing ``cleaned_df`` itself would turn 007 into 7 and 30 into 30.0.
+    """
+    result = original.copy()
+    for position in range(len(df.columns)):
+        filled = df.iloc[:, position].isna() & cleaned_df.iloc[:, position].notna()
+        if filled.any():
+            column = original.iloc[:, position].astype(object)
+            values = cleaned_df.iloc[:, position].astype(object).map(str)
+            result.isetitem(position, column.mask(filled, values))
+    return result
+
+
 def apply_approved_cleaning(
     df: pd.DataFrame,
     approved_columns: list[str],

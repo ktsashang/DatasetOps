@@ -39,14 +39,42 @@ Open the interactive API documentation at
 ## Identifier handling
 
 A column needs identifier review if the quality analyzer flags it **or** its
-name looks like an ID. The name check also catches repeated IDs, so identifiers
-are never automatically filled.
+name looks like an ID, an account number or a phone number. The name check also
+catches repeated IDs, so identifiers are never automatically filled. Names that
+ask a question, such as `has_id`, are ordinary columns.
 
 Training leaves out columns that look like identifiers, and columns of row
 numbers whose header is blank. Other columns of consecutive whole numbers are
 used, but with a warning. The web page at
 [http://127.0.0.1:8000/app](http://127.0.0.1:8000/app) lists every column left
 out.
+
+Postal codes such as `zip_code` are used as categories, because they are labels
+and not amounts.
+
+## Messy numbers
+
+If at least 90% of a text column with more than 20 different values are numbers,
+training reads it as a number column. Amounts such as `$1,200` and `₹12,34,567`
+become numbers. Anything unclear, such as `unknown` or `1,20`, is treated as
+blank, and a warning says how many cells and where the first one is.
+
+## Cleaned files
+
+`remove-duplicates` and `apply-cleaning` keep the original text of every cell
+they were not asked to change, so `007` stays `007`. Cells with words such as
+`NA` are written as empty cells.
+
+## When a model is not saved
+
+`save-model` refuses a model that is not clearly better than simple guessing,
+because a small lead can be luck. How clear it must be depends on the number of
+rows, so weak but real models are still saved. A model that was no better than
+guessing on the test rows is saved with a warning.
+
+Exact copies of rows are used only once in training, because a copy in both the
+training and the test rows makes scores look too good. A few equal rows, or
+equal rows in data with few different values, are kept.
 
 ## Training plan
 

@@ -128,6 +128,7 @@ $("save").onclick = async () => {
     const kind = saved.task_type === "classification" ? "a category" : "a number";
     const unused = saved.excluded_columns.map(c => `Column not used: ${c.column_name}. ${c.reason}`);
     $("model").value = saved.model_id;
+    predictionChanged();
     say("trainMsg", [`Saved model: ${saved.model.replaceAll("_", " ")}, predicting ${kind}.`,
       "New data needs these columns: " + saved.required_columns.join(", ") + ".", ...unused, ...saved.warnings].join("\n"));
     table("scores", ["Score on unseen test rows", "Value"], Object.entries(saved.test_metrics));
@@ -135,22 +136,33 @@ $("save").onclick = async () => {
   if (run === planRun) $("save").disabled = false;
 };
 
-$("predict").onclick = async () => {
-  const file = $("fresh").files[0];
+let predictRun = 0;  // late predictions must not appear under a newer file or model
+function predictionChanged() {
+  predictRun++;
   $("results").replaceChildren();
   $("download").hidden = true;
+  say("predictMsg", "");
+  $("predict").disabled = false;
+}
+$("fresh").onchange = $("model").oninput = predictionChanged;
+
+$("predict").onclick = async () => {
+  predictionChanged();
+  const run = predictRun;
+  const file = $("fresh").files[0];
   if (!file || !$("model").value.trim()) return say("predictMsg", "Add a model ID and a CSV file first.", true);
   $("predict").disabled = true;
   say("predictMsg", "Predicting…");
   try {
     const result = (await send("predict", file, { model_id: $("model").value.trim() })).result;
+    if (run !== predictRun) return;
     say("predictMsg", [`${result.predictions.length} predictions for ${result.target_column}.`, ...result.warnings].join("\n"));
     table("results", ["Row", "Prediction", "Confidence"], result.predictions.slice(0, 100).map(p =>
       [p.row_number, p.prediction, p.confidence === null ? "" : (p.confidence * 100).toFixed(1) + "%"]));
     URL.revokeObjectURL($("download").href);
     $("download").href = URL.createObjectURL(new Blob([result.predictions_csv], { type: "text/csv" }));
     $("download").hidden = false;
-  } catch (error) { say("predictMsg", error.message, true); }
-  $("predict").disabled = false;
+  } catch (error) { if (run === predictRun) say("predictMsg", error.message, true); }
+  if (run === predictRun) $("predict").disabled = false;
 };
 </script></body></html>

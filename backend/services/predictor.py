@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import sklearn
 
+from services.data_type_utils import read_amounts
 from services.input_schema import (
     build_input_schema,
     find_new_columns,
@@ -61,7 +62,7 @@ def save_best_model(
     comparison = compare_models(df, target_column, task_type)
     best = comparison["best_model"]
     if best == "simple_guess":
-        raise ValueError("Not saved: no model was better than simple guessing.")
+        raise ValueError("Not saved: no model was clearly better than simple guessing.")
 
     prepared = prepare_training_data(df, target_column, task_type)
     features = prepared["features"]
@@ -142,10 +143,22 @@ def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
                 f"{name}: {blank_count} blank value(s) filled using the training data."
             )
         if name in schema["numeric"]:
-            numbers = pd.to_numeric(column, errors="coerce")
-            if (numbers.isna() & column.notna()).any():
+            messy = name in schema.get("messy_numbers", [])
+            numbers = read_amounts(column) if messy else pd.to_numeric(column, errors="coerce")
+            bad_count = int((numbers.isna() & column.notna()).sum())
+            if bad_count and not messy:
                 raise ValueError(f"Column {name} must contain only numbers.")
-            features[name] = numbers.astype("float64").replace([np.inf, -np.inf], np.nan)
+            if bad_count:
+                warnings.append(
+                    f"{name}: {bad_count} cell(s) are not numbers and were treated as blank."
+                )
+            numbers = numbers.astype("float64")
+            infinite_count = int(np.isinf(numbers).sum())
+            if infinite_count:
+                warnings.append(
+                    f"{name}: {infinite_count} infinite value(s) were treated as blank."
+                )
+            features[name] = numbers.replace([np.inf, -np.inf], np.nan)
         else:
             unseen = set(column.dropna()) - saved["known_categories"][name]
             if unseen:

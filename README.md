@@ -53,7 +53,7 @@ out.
 `POST /datasets/plan` explains what training will do, without training
 anything: the kind of problem, the role and preparation of every column, which
 models are the most promising, and warnings about the data. The web page shows
-the plan as soon as you choose a file.
+the plan once you select a target column. It never selects one for you.
 
 The columns, steps and models come from the training code itself. The order of
 the models follows simple rules: with fewer than 500 rows, or fewer than 10

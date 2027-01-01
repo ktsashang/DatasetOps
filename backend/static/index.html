@@ -21,7 +21,8 @@ p[role=status]{white-space:pre-line}.bad{color:var(--bad)}
 
 <h2>1. Train</h2>
 <label for="train">Training data (CSV)</label><input id="train" type="file" accept=".csv">
-<label for="target">Column to predict</label><select id="target" disabled></select>
+<p id="fileMsg" role="status"></p>
+<label for="target">Column to predict</label><select id="target" disabled><option value="" disabled selected>Select target column</option></select>
 <label for="kind">Kind of answer</label><select id="kind"><option value="">Detect automatically</option><option value="classification">A category</option><option value="regression">A number</option></select>
 <p id="planMsg" role="status"></p><div class="scroll" id="planColumns"></div><div class="scroll" id="planModels"></div>
 <div><button id="save" disabled>Train and save model</button></div>
@@ -67,13 +68,21 @@ function trainFields() {
   return fields;
 }
 
-let planRun = 0;
-async function showPlan() {
-  const run = ++planRun;  // a slower, older plan must not replace a newer one
-  $("planColumns").replaceChildren();
-  $("planModels").replaceChildren();
+// Option 0 is the placeholder, so the user must choose a real column.
+const hasTarget = () => !$("target").disabled && $("target").selectedIndex > 0;
+
+let planRun = 0;  // a late plan or training result must not appear under a newer selection
+function selectionChanged() {
+  planRun++;
+  for (const id of ["planColumns", "planModels", "scores"]) $(id).replaceChildren();
   say("planMsg", "");
-  if ($("target").disabled) return;
+  say("trainMsg", "");
+  $("save").disabled = !hasTarget();
+  if (hasTarget()) showPlan();
+}
+
+async function showPlan() {
+  const run = planRun;
   say("planMsg", "Making a plan…");
   try {
     const plan = (await send("plan", $("train").files[0], trainFields())).plan;
@@ -84,41 +93,46 @@ async function showPlan() {
     table("planModels", ["Order", "Model", "Why"], plan.models.map(m => [m.rank, m.model.replaceAll("_", " "), m.reason]));
   } catch (error) { if (run === planRun) say("planMsg", error.message, true); }
 }
-$("target").onchange = $("kind").onchange = showPlan;
+$("target").onchange = $("kind").onchange = selectionChanged;
 
+let fileRun = 0;  // separate from planRun: changing the kind must not cancel a loading file
 $("train").onchange = async () => {
-  $("target").replaceChildren();
-  $("target").disabled = $("save").disabled = true;
-  $("scores").replaceChildren();
-  showPlan();
+  const run = ++fileRun;
+  $("target").length = 1;  // keep only the placeholder
+  $("target").selectedIndex = 0;
+  $("target").disabled = true;
+  selectionChanged();
+  say("fileMsg", "");
   const file = $("train").files[0];
   if (!file) return;
-  say("trainMsg", "Reading the file…");
+  say("fileMsg", "Reading the file…");
   try {
     const info = (await send("preview", file)).dataset;
-    if (file !== $("train").files[0]) return;
-    for (const column of info.columns) $("target").add(new Option(column.column_name));
-    $("target").selectedIndex = info.columns.length - 1;
-    $("target").disabled = $("save").disabled = false;
-    say("trainMsg", `${info.total_rows} rows, ${info.total_columns} columns, ${info.total_missing_values} blank cells, ${info.duplicate_rows} duplicate rows.`);
-    showPlan();
-  } catch (error) { say("trainMsg", error.message, true); }
+    if (run !== fileRun) return;
+    // The explicit value keeps the exact name; otherwise the browser trims spaces.
+    for (const { column_name: name } of info.columns) $("target").add(new Option(name, name));
+    $("target").disabled = false;
+    say("fileMsg", `${info.total_rows} rows, ${info.total_columns} columns, ${info.total_missing_values} blank cells, ${info.duplicate_rows} duplicate rows.`);
+  } catch (error) { if (run === fileRun) say("fileMsg", error.message, true); }
 };
 
 $("save").onclick = async () => {
+  if (!hasTarget()) return say("trainMsg", "Select a target column first.", true);
+  const run = planRun;
   $("save").disabled = true;
   $("scores").replaceChildren();
   say("trainMsg", "Training. This can take a few seconds…");
   try {
     const saved = (await send("save-model", $("train").files[0], trainFields())).saved_model;
+    if (run !== planRun) return;
     const kind = saved.task_type === "classification" ? "a category" : "a number";
     const unused = saved.excluded_columns.map(c => `Column not used: ${c.column_name}. ${c.reason}`);
     $("model").value = saved.model_id;
     say("trainMsg", [`Saved model: ${saved.model.replaceAll("_", " ")}, predicting ${kind}.`,
       "New data needs these columns: " + saved.required_columns.join(", ") + ".", ...unused, ...saved.warnings].join("\n"));
     table("scores", ["Score on unseen test rows", "Value"], Object.entries(saved.test_metrics));
-  } catch (error) { say("trainMsg", error.message, true); }
-  $("save").disabled = false;
+  } catch (error) { if (run === planRun) say("trainMsg", error.message, true); }
+  if (run === planRun) $("save").disabled = false;
 };
 
 $("predict").onclick = async () => {

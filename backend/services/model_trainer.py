@@ -27,10 +27,22 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from services.column_profiler import assess_identifier, matches_code_format
 from services.data_type_utils import (
+    COMMA_NUMBER_ADVICE,
+    has_unclear_commas,
+    is_comma_number_column,
     is_complex_column,
     is_datetime_column,
     is_number_column_with_bad_cells,
     read_amounts,
+)
+from services.date_features import (
+    OTHER_ORDER,
+    DateParts,
+    date_format_label,
+    describe_bad_dates,
+    find_date_format,
+    is_ambiguous_order,
+    read_dates,
 )
 from services.identifier_utils import (
     has_identifier_name_hint,
@@ -52,10 +64,13 @@ EXCLUSION_REASONS = {
     "identifier": "Looks like an identifier.",
     "row_numbers": "Looks like row numbers.",
     "constant": "Empty or has only one value.",
-    "date": "Dates need separate preparation.",
+    "date": "The dates are written in more than one format, or mixed with times.",
+    "time": "Contains only times without a date, which training cannot use yet.",
     "free_text": "Too many different text values.",
 }
 UUID_REASON = "Looks like an identifier: almost every value is a different UUID."
+SAME_DAY_REASON = "Every date is the same day."
+COMMA_NUMBER_REASON = f"The column {COMMA_NUMBER_ADVICE}"
 CODE_REASON = "Too many different text values. They look like codes, such as AB101."
 REVIEW_REASONS = {
     "identifier": (
@@ -74,6 +89,22 @@ INCLUDED_REASONS = {
     ),
 }
 USER_EXCLUDED_REASON = "You left this column out."
+RANDOM_SPLIT_WARNING = (
+    "Rows are split at random, not by date. The scores can look too good if you want to "
+    "predict future dates."
+)
+
+
+class NoUsableColumnsError(ValueError):
+    """Raised when no column is left to learn from.
+
+    ``decisions`` says why for every column, as returned by select_features, so that
+    a user can still bring one back.
+    """
+
+    def __init__(self, message: str, decisions: list[dict]):
+        super().__init__(message)
+        self.decisions = decisions
 
 
 def _is_number_column(column):
@@ -117,18 +148,23 @@ def _find_identifier_exclusion(name, column, assessment):
     return None
 
 
-def _find_fixed_exclusion(column):
+def _find_fixed_exclusion(column, date_format=None):
     """Return the role and reason if training cannot use a column, or None.
 
-    Nobody can overrule this check.
+    ``date_format`` is set for date columns that training can read. Nobody can
+    overrule this check.
     """
     values = column.dropna()
     distinct = values.nunique()
     role = None
     if distinct <= 1:
         role = "constant"
+    elif date_format:
+        if read_dates(values, date_format).nunique() <= 1:
+            return "constant", SAME_DAY_REASON
     elif is_datetime_column(column, infer_dtype(column, skipna=True)):
-        role = "date"
+        only_times = values.astype(str).str.match(r"\s*\d{1,2}:").all()
+        role = "time" if only_times else "date"
     elif not _is_number_column(column) and distinct > 20 and distinct / len(values) > 0.5:
         if matches_code_format(values.tolist()):
             return "free_text", CODE_REASON
@@ -152,6 +188,8 @@ def _describe_feature(column, correction):
     """Return the role of a column that training uses, and why it has that role."""
     if correction == "messy_number":
         return "number", "Almost every value is a number."
+    if correction == "date":
+        return "date", "Contains dates."
     if correction == "code":
         return "category", "A postal code is a label, not an amount."
     if _is_number_column(column):
@@ -159,30 +197,43 @@ def _describe_feature(column, correction):
     return "category", "Contains text or true/false values."
 
 
+def _without_none(column):
+    """Read the word "None" as blank, as in every column that is not plain text."""
+    return column.mask(column.astype(object) == "None")
+
+
 def _correct_column_type(name, column):
-    """Return the column with the type a person would give it, and what changed.
+    """Return the column with the type a person would give it, what changed, and
+    the format if it holds dates.
 
     One bad cell makes Pandas read a number column as text, and postal codes look
     like numbers although they are labels. Nothing is learned from the data here.
+    Dates stay text, because the pipeline reads them, but invalid ones become blank.
     """
     if is_bool_dtype(column):
-        return column, None
+        return column, None, None
     if is_numeric_dtype(column):
         values = column.dropna()
         if is_postal_code_name(name) and all(float(value).is_integer() for value in values):
             text = column.astype(object).map(
                 lambda value: np.nan if pd.isna(value) else str(int(value))
             )
-            return text.astype(object), "code"
-        return column, None
+            return text.astype(object), "code", None
+        return column, None, None
+    if date_format := find_date_format(_without_none(column)):
+        text = column.astype(object)
+        return text.where(read_dates(column, date_format).notna(), np.nan), "date", date_format
     numbers = read_amounts(column)
     if is_number_column_with_bad_cells(column, numbers):
-        return numbers, "messy_number"
-    return column, None
+        return numbers, "messy_number", None
+    return column, None, None
 
 
-def _prepare_features(features):
-    """Split columns into numeric and categorical, without filling anything."""
+def _prepare_features(features, dates):
+    """Split columns into numeric and categorical, without filling anything.
+
+    Columns in ``dates`` belong to neither. They stay text until the pipeline.
+    """
     features = features.copy()
     numeric, categorical = [], []
     for name in features.columns:
@@ -192,6 +243,8 @@ def _prepare_features(features):
                 [np.inf, -np.inf], np.nan
             )
             numeric.append(name)
+        elif name in dates:
+            features[name] = column.astype(object)
         else:
             text = column.astype(object)
             features[name] = text.map(
@@ -201,12 +254,18 @@ def _prepare_features(features):
     return features, numeric, categorical
 
 
-def _build_pipeline(model, numeric, categorical):
-    """Every fill value and encoding is learned inside the pipeline."""
-    numeric_steps = Pipeline([
-        ("fill", SimpleImputer(strategy="median", keep_empty_features=True)),
-        ("scale", StandardScaler()),
-    ])
+def _build_pipeline(model, numeric, categorical, dates=None):
+    """Every fill value and encoding is learned inside the pipeline.
+
+    ``dates`` maps each date column to its format.
+    """
+    def number_steps():
+        return [
+            ("fill", SimpleImputer(strategy="median", keep_empty_features=True)),
+            ("scale", StandardScaler()),
+        ]
+
+    numeric_steps = Pipeline(number_steps())
     categorical_steps = Pipeline([
         ("fill", SimpleImputer(strategy="most_frequent", keep_empty_features=True)),
         ("encode", OneHotEncoder(handle_unknown="ignore")),
@@ -214,6 +273,10 @@ def _build_pipeline(model, numeric, categorical):
     prepare = ColumnTransformer([
         ("numeric", numeric_steps, numeric),
         ("categorical", categorical_steps, categorical),
+        *(
+            (f"date_{number}", Pipeline([("split", DateParts(date_format)), *number_steps()]), [name])
+            for number, (name, date_format) in enumerate((dates or {}).items())
+        ),
     ])
     return Pipeline([("prepare", prepare), ("model", model)])
 
@@ -348,6 +411,7 @@ def select_features(
     has_target = df[target_column].notna()
     # A copy, because corrected columns replace the original ones below.
     data = df[has_target].copy()
+    unclear_commas = has_unclear_commas(df)
     decisions, warnings, general_warnings, refused = [], [], [], []
     for name in df.columns:
         decision = {
@@ -361,13 +425,20 @@ def select_features(
             "blocked_reason": None,
             "user_choice": None,
             "correction": None,
+            "date_format": None,
         }
         decisions.append(decision)
         if name == target_column:
             continue
 
         original = data[name]
-        column, correction = _correct_column_type(name, original)
+        comma_warning = None
+        if unclear_commas and is_comma_number_column(original):
+            comma_warning = f"{name}: {COMMA_NUMBER_ADVICE}"
+        # Commas that are unclear must never be read as thousands.
+        column, correction, date_format = (
+            (original, None, None) if comma_warning else _correct_column_type(name, original)
+        )
         if correction:
             data[name] = column
         # Check every row: leaving out unlabelled rows would create gaps.
@@ -377,7 +448,9 @@ def select_features(
         assessment = assess_identifier(known_name, all_rows)
 
         identifier = _find_identifier_exclusion(name, column, assessment)
-        fixed = _find_fixed_exclusion(column)
+        fixed = _find_fixed_exclusion(column, date_format)
+        if comma_warning and fixed and fixed[0] == "free_text":
+            fixed = "free_text", COMMA_NUMBER_REASON
         decision["can_change"] = fixed is None
         if fixed:
             decision["blocked_reason"] = fixed[1]
@@ -385,6 +458,9 @@ def select_features(
                 refused.append(f"Cannot include {name}. {fixed[1]}")
         if fixed or (identifier and name not in included):
             decision["role"], decision["reason"] = identifier or fixed
+            if comma_warning and decision["role"] == "free_text":
+                general_warnings.append(comma_warning)
+                warnings.append(comma_warning)
             continue
         if name in excluded:
             decision["role"], decision["reason"] = "user_excluded", USER_EXCLUDED_REASON
@@ -393,14 +469,27 @@ def select_features(
         decision["role"], decision["reason"] = _describe_feature(column, correction)
         decision["used"] = True
         decision["correction"] = correction
+        decision["date_format"] = date_format
 
-        problems = []
-        bad_cells = column.isna() & original.notna()
+        problems = [comma_warning] if comma_warning else []
+        bad_cells = column.isna() & (_without_none(original) if date_format else original).notna()
         if bad_cells.any():
             position = np.flatnonzero(has_target)[bad_cells.argmax()]
+            problem, hint = (
+                describe_bad_dates(original[bad_cells], date_format) if date_format
+                else (f"{int(bad_cells.sum())} cell(s) are not numbers", "")
+            )
             problems.append(
-                f"{name}: {int(bad_cells.sum())} cell(s) are not numbers and are treated "
-                f"as blank. The first is in data row {position + 1}."
+                f"{name}: {problem} and are treated as blank. "
+                f"The first is in data row {position + 1}.{hint}"
+            )
+        if date_format and is_ambiguous_order(column, date_format):
+            chosen, other = (
+                date_format_label(key) for key in (date_format, OTHER_ORDER[date_format])
+            )
+            problems.append(
+                f"{name}: the dates fit both {chosen} and {other}. They are read as {chosen}. "
+                "If that is wrong, write them as year-month-day."
             )
         if is_numeric_dtype(column) and (infinite := int(np.isinf(column).sum())):
             problems.append(f"{name}: {infinite} infinite value(s) are treated as blank.")
@@ -446,6 +535,13 @@ def prepare_training_data(
         )
     if df.columns.duplicated().any():
         raise ValueError("Column names must be unique.")
+    # A few different prices would otherwise be trained as categories.
+    if (
+        target_column in df.columns
+        and has_unclear_commas(df)
+        and is_comma_number_column(df[target_column])
+    ):
+        raise ValueError(f"Cannot train: the target {target_column} {COMMA_NUMBER_ADVICE}")
     task_type = _choose_task_type(df, target_column, task_type)
 
     labels = df[target_column].dropna()
@@ -480,9 +576,19 @@ def prepare_training_data(
         for kind in ("code", "messy_number")
     }
     if not used:
-        raise ValueError("Cannot train: no usable feature columns.")
+        # Without a used column, these warnings can only be about unclear commas.
+        raise NoUsableColumnsError(
+            " ".join(["Cannot train: no usable feature columns.", *selection["general_warnings"]]),
+            selection["columns"],
+        )
 
-    features, numeric, categorical = _prepare_features(data[used])
+    dates = {
+        item["column_name"]: item["date_format"]
+        for item in selection["columns"] if item["date_format"]
+    }
+    if dates:
+        later_warnings.append(RANDOM_SPLIT_WARNING)
+    features, numeric, categorical = _prepare_features(data[used], dates)
     copies = _find_copies(features, target, numeric)
     if copies is not None:
         features, target = features[~copies], target[~copies]
@@ -502,6 +608,7 @@ def prepare_training_data(
         "target": target,
         "numeric": numeric,
         "categorical": categorical,
+        "dates": dates,
         "codes": corrected["code"],
         "messy_numbers": corrected["messy_number"],
         "used": used,
@@ -551,7 +658,7 @@ def train_baseline_model(
         dummy = DummyRegressor(strategy="mean")
         main_score = "r2"
 
-    pipeline = _build_pipeline(model, numeric, categorical)
+    pipeline = _build_pipeline(model, numeric, categorical, prepared["dates"])
     pipeline.fit(x_train, y_train)
     metrics = _scores(task_type, y_test, pipeline.predict(x_test))
     dummy.fit(x_train, y_train)

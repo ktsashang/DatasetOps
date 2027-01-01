@@ -51,8 +51,22 @@ The developer is learning software engineering and aiml engineering. Explain imp
 
 ## Current backend structure
 
-- backend/main.py: FastAPI application and endpoints
+- backend/main.py: FastAPI application and thin endpoints. Slow work runs in a thread.
 - backend/services/: data and machine learning logic
+  - Reading files: csv_service.py (upload checks, delimiter, blanks)
+  - Types and names: data_type_utils.py, identifier_utils.py, date_features.py (date
+    formats, and the DateParts step that saved models import by its path)
+  - Describing data: dataset_summary.py, column_profiler.py, validation.py,
+    quality_analyzer.py, advanced_quality_analyzer.py, target_analyzer.py
+  - Cleaning: cleaning_recommender.py, cleaning_executor.py, duplicate_handler.py
+  - Training: model_trainer.py (select_features decides which columns are used, and
+    _build_pipeline holds every fitted step), model_comparer.py, training_planner.py
+  - Prediction: input_schema.py (how training read each column), predictor.py (saves
+    models and predicts)
+- backend/models/: saved models, created by the app and ignored by Git
 - backend/static/index.html: the web page
 - backend/tests/: the test suite
 - backend/benchmarks/: slow measurements that are not part of the tests
+- backend/sample_*.csv: small example files
+- requirements.txt: pinned dependencies
+- .github/workflows/tests.yml: runs the tests on GitHub

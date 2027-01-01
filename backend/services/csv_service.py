@@ -1,8 +1,10 @@
 import asyncio
 import csv
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from io import BytesIO, TextIOWrapper
+from itertools import islice
 from typing import Protocol
 
 import pandas as pd
@@ -10,6 +12,7 @@ from pandas.api.types import infer_dtype
 from pandas.errors import EmptyDataError, ParserError
 
 from services.data_type_utils import (
+    DELIMITER_KEY,
     MAX_EXACT_DIGITS,
     is_datetime_column,
     is_long_code_column,
@@ -25,6 +28,9 @@ STR_NA_VALUES = {
 }
 LONG_DIGITS = re.compile(rb"\d{%d}" % (MAX_EXACT_DIGITS + 1))
 SEARCH_BLOCK = 64 * 1024
+# The first delimiter that fits is used, so an unclear file is read with commas.
+DELIMITERS = (",", ";", "\t")
+DELIMITER_SAMPLE_ROWS = 100
 
 
 class AsyncReadableUpload(Protocol):
@@ -85,10 +91,33 @@ def validate_csv_filename(filename: str | None) -> str:
     return filename
 
 
-def _count_extra_cells(contents: bytes) -> int:
+def _rows_with_text(lines: Iterable[str], delimiter: str) -> Iterator[list[str]]:
+    """Split lines into cells, respecting quotes and skipping blank lines."""
+    rows = csv.reader(lines, delimiter=delimiter)
+    return (row for row in rows if len(row) > 1 or "".join(row).strip())
+
+
+def _detect_delimiter(contents: bytes) -> str:
+    """Return the first delimiter that splits the header and every sampled row.
+
+    A comma is returned when nothing fits. That keeps files with one column, whose
+    text may contain semicolons, in one column.
+    """
+    for delimiter in DELIMITERS:
+        with TextIOWrapper(BytesIO(contents), encoding="utf-8-sig", newline="") as text:
+            try:
+                sample = list(islice(_rows_with_text(text, delimiter), DELIMITER_SAMPLE_ROWS + 1))
+            except csv.Error:
+                continue
+        if sample and all(len(row) > 1 for row in sample):
+            return delimiter
+    return ","
+
+
+def _count_extra_cells(contents: bytes, delimiter: str) -> int:
     """Count how many more cells the first data row has than the header."""
     with TextIOWrapper(BytesIO(contents), encoding="utf-8-sig", newline="") as text:
-        rows = (row for row in csv.reader(text) if len(row) > 1 or "".join(row).strip())
+        rows = _rows_with_text(text, delimiter)
         try:
             header, first_row = next(rows, []), next(rows, [])
         except csv.Error:
@@ -97,16 +126,21 @@ def _count_extra_cells(contents: bytes) -> int:
 
 
 def _read_table(contents: bytes, **options) -> pd.DataFrame:
-    """Parse CSV bytes without letting extra commas shift the columns.
+    """Parse CSV bytes without letting extra delimiters shift the columns.
 
     When rows have more cells than the header, Pandas uses the first columns as
     row labels, which puts every value under the wrong name.
+
+    The detected delimiter is kept in ``attrs``, because it decides what a comma in
+    a number means.
     """
+    delimiter = _detect_delimiter(contents)
     # By default Pandas guesses types in chunks, so a large file could hold both
     # "007" and 7 for the same code.
-    options = {"low_memory": False, **options}
+    options = {"low_memory": False, "sep": delimiter, **options}
     df = pd.read_csv(BytesIO(contents), **options)
-    if df.empty or not _count_extra_cells(contents):
+    df.attrs[DELIMITER_KEY] = delimiter
+    if df.empty or not _count_extra_cells(contents, delimiter):
         return df
 
     column_count = len(df.columns)
@@ -116,12 +150,14 @@ def _read_table(contents: bytes, **options) -> pd.DataFrame:
             "Some rows have more values than the header has column names."
         )
     # Only the blank extra cells checked above are left out here.
-    return pd.read_csv(
+    df = pd.read_csv(
         BytesIO(contents),
         index_col=False,
         usecols=range(column_count),
         **options,
     )
+    df.attrs[DELIMITER_KEY] = delimiter
+    return df
 
 
 def _has_long_digits(contents: bytes) -> bool:

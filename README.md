@@ -49,9 +49,10 @@ the same function, `select_features()`. It leaves out:
 - Columns whose name looks like an identifier, even if the values repeat.
 - Columns where almost every value is a different UUID, whatever their name is.
 - Columns of row numbers whose header is blank.
-- Empty or constant columns, dates, and text with too many different values. If
-  the text values are codes such as `AB101`, the reason says so, even when a few
-  codes repeat.
+- Empty or constant columns, columns that only hold times such as `10:30`, and text
+  with too many different values. If the text values are codes such as `AB101`, the
+  reason says so, even when a few codes repeat.
+- Date columns that mix several formats, or where every date is the same day.
 
 An identifier name is ignored when the column has only one or two different
 values, because a column such as `id_verified` cannot tell rows apart. A column
@@ -80,7 +81,7 @@ may contain commas.
 
 - `exclude_columns` removes a column that would be used.
 - `include_columns` brings back an identifier or a column of row numbers. It is
-  then used with a warning. Empty or constant columns, dates and free text can
+  then used with a warning. Empty or constant columns, times and free text can
   never be included, so unique UUIDs cannot be either.
 
 Choices that match the recommendation change nothing. The request fails with an
@@ -95,6 +96,58 @@ holds the warnings without the reviews that each column already shows.
 On the web page, use the checkboxes in the plan. "Reset to recommended" undoes
 your choices, and so does changing the file or the target. Training uses exactly
 the plan on the screen.
+
+If no column is left, `plan` still answers with status 400. The response then also
+has `columns`, with the same details as a plan, so the page can show the table and
+you can include an identifier.
+
+## CSV formats
+
+The file must be UTF-8. Cells may be separated by commas, semicolons or tabs. The
+first of these that splits the header and each of the first 100 rows is used. If none
+does, the file is read with commas, so text with semicolons in a one-column file stays
+in one column. Downloaded files always use commas.
+
+In a semicolon file, `57,690` can mean 57.69 or 57690. Columns with such numbers are
+never converted. They stay text, which usually leaves them out of training, and a
+warning asks you to save the file with decimal points. A target with such numbers is
+refused, and prediction refuses them in a number column. Comma and tab files read `57,690` as 57690.
+
+## Dates
+
+Training splits each date column into year, month, day and weekday. A column counts as
+dates if at least 90% of its values fit one of these formats:
+
+| Format | Example |
+|---|---|
+| year-month-day | `2026-01-05` |
+| day/month/year | `05/01/2026` |
+| month/day/year | `01/05/2026` |
+| day month year | `5 Jan 2026` |
+| month day year | `Jan 5, 2026` |
+
+Numbers may be separated by `-` or `/`. A time after the date is ignored. Dates with
+dots, such as `05.01.2026`, and years with two digits are not recognized.
+
+The format is chosen once, from all rows that have a target, and saved with the model.
+`01/02/2026` fits two orders: the one that reads more values is used, and day first if
+both read the same number. A warning says when the order was unclear, and when some
+values fit only the other order.
+
+Blank and invalid dates are filled with the median of the training rows. In prediction
+they cause a warning, but if more than half of the dates in a column do not fit the
+saved format, the file is refused.
+
+**Check the order of day and month when you predict.** If a file uses the other order
+and has no day above 12, the app cannot notice it. The result therefore shows how each
+date was read, such as `joined: read as day/month/year`, and has it in `date_formats`.
+
+**Predicting the future.** Rows are split into training and test rows at random, not by
+date. The model can then learn from days later than the ones it is tested on, so the
+scores can look too good if you want to predict future dates. The plan warns about this
+whenever a date column is used.
+
+Models saved before dates were supported still work, and ignore their date columns.
 
 ## Messy numbers
 

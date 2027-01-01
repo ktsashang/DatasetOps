@@ -22,9 +22,9 @@ from services.duplicate_handler import (
     remove_duplicate_rows,
 )
 from services.target_analyzer import analyze_target
-from services.model_trainer import train_baseline_model
+from services.model_trainer import NoUsableColumnsError, train_baseline_model
 from services.model_comparer import compare_models
-from services.training_planner import plan_training
+from services.training_planner import describe_columns, plan_training
 from services.predictor import (
     ModelNotFoundError,
     predict_rows,
@@ -313,6 +313,12 @@ async def plan_uploaded_dataset_training(
             include_columns,
             exclude_columns,
         )
+    except NoUsableColumnsError as error:
+        # The user may still include a column, so the page needs the full list.
+        columns = await run_in_threadpool(
+            describe_columns, parsed_upload.dataframe, error.decisions
+        )
+        return JSONResponse({"detail": str(error), "columns": columns}, status_code=400)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 

@@ -10,7 +10,14 @@ import numpy as np
 import pandas as pd
 import sklearn
 
-from services.data_type_utils import read_amounts
+from services.data_type_utils import (
+    COMMA_NUMBER_ADVICE,
+    find_comma_numbers,
+    has_unclear_commas,
+    is_comma_number_column,
+    read_amounts,
+)
+from services.date_features import date_format_label, describe_bad_dates, read_dates
 from services.input_schema import (
     build_input_schema,
     find_new_columns,
@@ -76,6 +83,7 @@ def save_best_model(
         _candidates(prepared["task_type"], len(features))[best],
         prepared["numeric"],
         prepared["categorical"],
+        prepared["dates"],
     )
     pipeline.fit(features, prepared["target"])
 
@@ -124,6 +132,25 @@ def _load(model_id: str) -> dict:
     return saved
 
 
+def _check_dates(column: pd.Series, name: str, date_format: str) -> str | None:
+    """Return a warning about dates that do not fit the saved format, if any.
+
+    Raise ValueError if most do not fit, because the answers would then be based
+    on filled values instead of the user's dates.
+    """
+    dates = column.dropna()
+    bad_values = dates[read_dates(dates, date_format).isna()]
+    if bad_values.empty:
+        return None
+    problem, hint = describe_bad_dates(bad_values, date_format)
+    if len(bad_values) > len(dates) / 2:
+        raise ValueError(
+            f"Column {name} must contain dates written as {date_format_label(date_format)}, "
+            f"as in training. {len(bad_values)} of {len(dates)} date(s) are not.{hint}"
+        )
+    return f"{name}: {problem} and were treated as blank.{hint}"
+
+
 def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
     """Return one prediction per row without changing the input."""
     saved = _load(model_id)
@@ -135,6 +162,9 @@ def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
         raise ValueError(f"Missing required columns: {', '.join(missing)}.")
 
     features = pd.DataFrame(index=df.index)
+    unclear_commas = has_unclear_commas(df)
+    # Models saved before dates were supported have no formats.
+    date_formats = schema.get("dates", {})
     warnings = []
     new_columns = find_new_columns(df, schema)
     if new_columns:
@@ -148,7 +178,13 @@ def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
             warnings.append(
                 f"{name}: {blank_count} blank value(s) filled using the training data."
             )
-        if name in schema["numeric"]:
+        if name in date_formats:
+            if warning := _check_dates(column, name, date_formats[name]):
+                warnings.append(warning)
+            features[name] = column
+        elif name in schema["numeric"]:
+            if unclear_commas and find_comma_numbers(column).any():
+                raise ValueError(f"Column {name} {COMMA_NUMBER_ADVICE}")
             messy = name in schema.get("messy_numbers", [])
             numbers = read_amounts(column) if messy else pd.to_numeric(column, errors="coerce")
             bad_count = int((numbers.isna() & column.notna()).sum())
@@ -169,6 +205,8 @@ def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
             unseen = set(column.dropna()) - saved["known_categories"][name]
             if unseen:
                 warnings.append(f"{name}: contains values the model never saw.")
+            if unclear_commas and is_comma_number_column(column):
+                warnings.append(f"{name}: {COMMA_NUMBER_ADVICE}")
             features[name] = column
 
     pipeline = saved["pipeline"]
@@ -195,6 +233,12 @@ def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
     return {
         "model": saved["model"],
         "target_column": saved["target_column"],
+        # How each date was read. A file with the other order of day and month may
+        # fit the format too, so only a person can notice that it is wrong.
+        "date_formats": {
+            str(name): date_format_label(date_format)
+            for name, date_format in date_formats.items()
+        },
         "predictions": [
             {"row_number": number, "prediction": answer, "confidence": score}
             for number, (answer, score) in enumerate(zip(answers, confidence), start=1)

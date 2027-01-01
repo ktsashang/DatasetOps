@@ -28,6 +28,17 @@ AMOUNT_TEXT = re.compile(
     r"\s*(?P<sign>[+-]?)\s*[$€£₹]?\s*"
     r"(?P<whole>\d{1,3}(,\d{3})+|\d{1,2}(,\d{2})+,\d{3}|\d+)(?P<decimals>\.\d+)?\s*"
 )
+# Any number with a comma, also the European 1.234,56 and 57,69 €. With *+ a long
+# run of spaces is only tried once, which keeps strange cells fast.
+COMMA_NUMBER = re.compile(
+    r"[+-]?\s*+[$€£₹]?\s*+\d[\d.\s]*+(,\d+)+(\.\d+)?\s*[$€£₹]?"
+)
+COMMA_NUMBER_ADVICE = (
+    "has numbers with commas. In a semicolon file, 57,690 can mean 57.69 or 57690, so "
+    "they are not read as numbers. Save the file with decimal points, such as 57.69."
+)
+# Where the CSV service keeps the delimiter of a file, in DataFrame.attrs.
+DELIMITER_KEY = "delimiter"
 MIN_NUMBER_SHARE = 0.9
 MIN_DISTINCT_NUMBERS = 20
 
@@ -93,6 +104,30 @@ def read_amounts(column: pd.Series) -> pd.Series:
 
     values = column.astype(object).map(without_symbols)
     return pd.to_numeric(values, errors="coerce").astype("float64")
+
+
+def has_unclear_commas(df: pd.DataFrame) -> bool:
+    """Return whether a comma in this file's numbers may be a decimal point.
+
+    Programs that write decimal commas use semicolons between the cells.
+    """
+    return df.attrs.get(DELIMITER_KEY) == ";"
+
+
+def find_comma_numbers(column: pd.Series) -> pd.Series:
+    """Return which cells are text that holds a number with a comma."""
+    return column.astype(object).map(
+        lambda value: isinstance(value, str) and COMMA_NUMBER.fullmatch(value.strip()) is not None
+    ).astype(bool)
+
+
+def is_comma_number_column(column: pd.Series) -> bool:
+    """Return whether a column holds numbers, and at least one has a comma."""
+    with_comma = find_comma_numbers(column)
+    if not with_comma.any():
+        return False
+    are_numbers = with_comma | read_amounts(column).notna()
+    return bool(are_numbers.sum() >= MIN_NUMBER_SHARE * column.notna().sum())
 
 
 def is_number_column_with_bad_cells(column: pd.Series, numbers: pd.Series) -> bool:

@@ -49,7 +49,11 @@ async function send(path, file, fields = {}) {
     for (const item of [value].flat()) body.append(key, item);  // a list repeats its field
   const response = await fetch("/datasets/" + path, { method: "POST", body });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Request failed (" + response.status + ").");
+  if (!response.ok) {
+    const error = new Error(typeof data.detail === "string" ? data.detail : "Request failed (" + response.status + ").");
+    error.columns = data.columns;  // a plan without usable columns still describes them
+    throw error;
+  }
   return data;
 }
 
@@ -174,8 +178,10 @@ async function showPlan() {
   } catch (error) {
     if (run !== planRun) return;
     say("planMsg", error.message, true);
-    clearOldDetails();
-    say("planState", boxes.size ? "The plan was not updated. Change a checkbox, reset or try again." : "");
+    if (error.columns) showColumns(error.columns);
+    else clearOldDetails();
+    say("planState", error.columns?.some(c => c.can_change) ? "There is no plan yet. Tick a column in the table to use it."
+      : boxes.size && !error.columns ? "The plan was not updated. Change a checkbox, reset or try again." : "");
     $("retry").hidden = false;
   }
 }
@@ -255,7 +261,8 @@ $("predict").onclick = async () => {
   try {
     const result = (await send("predict", file, { model_id: $("model").value.trim() })).result;
     if (run !== predictRun) return;
-    say("predictMsg", [`${result.predictions.length} predictions for ${result.target_column}.`, ...result.warnings].join("\n"));
+    say("predictMsg", [`${result.predictions.length} predictions for ${result.target_column}.`,
+      ...Object.entries(result.date_formats).map(([name, format]) => `${name}: read as ${format}.`), ...result.warnings].join("\n"));
     table("results", ["Row", "Prediction", "Confidence"], result.predictions.slice(0, 100).map(p =>
       [p.row_number, p.prediction, p.confidence === null ? "" : (p.confidence * 100).toFixed(1) + "%"]));
     URL.revokeObjectURL($("download").href);

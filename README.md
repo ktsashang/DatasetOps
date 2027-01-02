@@ -50,6 +50,7 @@ in a database. The CSV and model files stay on disk in `backend/datasets/` and
 | `POST /runs` | Train a saved dataset in the background |
 | `GET /runs`, `GET /runs/{id}` | List the training history, or view one run |
 | `GET /models`, `DELETE /models/{id}` | List or delete models |
+| `POST /agent/sessions` and below | Let the agent prepare a dataset. See "AI agent" |
 
 - **Datasets** are only kept if you save them, with "Save dataset" on the web page or
   `POST /datasets`. The exact bytes are stored, so training by ID gives the same result
@@ -114,6 +115,92 @@ database.
 
 **On Windows there is no lock.** The app starts with a warning instead. Do not start it
 twice, because the second copy would mark the training runs of the first one as failed.
+
+## AI agent
+
+The agent looks at a saved dataset, proposes changes, waits for your decision, trains, and
+explains the result. It works without an LLM, and it has no web page yet.
+
+```mermaid
+flowchart TD
+  S([POST /agent/sessions]) --> C[Choose a tool]
+  C -->|tool call| T[Run a read-only tool]
+  T --> C
+  C -->|done, or 6 tool calls| P[Propose actions]
+  P --> A{{You approve or reject each action}}
+  A --> D[Apply to a new dataset]
+  D --> Q[Add to the training queue]
+  Q -->|queue is full| F{{Wait for a place}}
+  F --> Q
+  Q --> W{{Wait until training ends}}
+  W --> E[Explain with stored results]
+  E --> X([succeeded or failed])
+  A -.->|cancel| Z([cancelled])
+```
+
+At the steps with pointed sides, the session is only stored. No thread waits for it.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /agent/sessions` | Starts a session: `dataset_id`, `target_column`, optional `task_type` and `use_llm` (default `false`) |
+| `GET /agent/sessions`, `GET /agent/sessions/{id}` | List sessions, or show every step, proposal and LLM request |
+| `POST /agent/sessions/{id}/decisions` | `{"decisions": [{"proposal_id": "...", "decision": "approve"}]}`, or `"reject"` |
+| `POST /agent/sessions/{id}/cancel` | Ends a session without training |
+
+- **Actions:** the agent can only propose to remove exact duplicate rows, and to include or
+  exclude a column under the rules in "Choosing the columns yourself". Blanks are never
+  filled in the dataset, because that would leak test data into training.
+- **Decisions** must cover every proposal, and are tried on the data first. If the approved
+  actions cannot be trained together, the answer is status 400 and you can decide again.
+  Sending the same decisions twice changes nothing. Different ones get status 409.
+- **Rejecting everything still trains**, with the original dataset and the recommended
+  columns. To avoid training, cancel. That works until the training is queued. A dataset
+  that the session has already created is kept.
+- **Removing duplicates** saves a new dataset with a `parent_dataset_id`. The original never
+  changes. The rows are cut out of the original bytes, and the result is read again and
+  compared. `NA` and empty cells count as the same.
+- **After a restart**, sessions continue where they were. Only a training that was queued or
+  running fails, as described above, and its session ends. Start a new session to try again.
+- **Deleting a dataset** is always possible. A session that still needs it ends with an error.
+
+### Using an LLM
+
+Set these before you start the app, and send `"use_llm": true` with the session:
+
+```bash
+export LLM_BASE_URL="http://localhost:11434/v1"   # any OpenAI-compatible server
+export LLM_MODEL="name-of-the-model"
+export LLM_API_KEY="..."                          # only if the server needs one
+```
+
+- **Nothing leaves this computer without `use_llm: true`.** If it is missing, no LLM is set
+  up, or the LLM fails, rules do the work and `method_reason` says why.
+- **The LLM gets** column names, types, counts, percentages, and reasons and warnings written
+  by this app. It never gets rows, cell values or the filename. `llm_requests` in a session
+  shows exactly what was sent. If a CSV has no header, its first row becomes the names, so
+  do not use an LLM with such a file.
+- **The LLM cannot change anything.** It can call five read-only tools and propose actions by
+  column ID. The server checks each proposal, and you decide. Its reasons are still text from
+  a model that may have read a misleading column name, so check the evidence.
+- **The LLM never writes numbers.** It is not told any score, and writes placeholders such as
+  `{test_score}` that the server fills in. Text with a digit, a number word, a link or an
+  unknown placeholder is replaced by the rule-based explanation. Words without numbers, such
+  as "excellent", are not checked.
+- **Limits per session:** 6 tool calls, 10 requests, 30 seconds per request and 120 seconds in
+  total. They are counted in the database, so a restart does not reset them.
+- **The address** must use https, except for localhost. Redirects, proxies and `.netrc` files
+  are ignored, so the key only goes to that address. The key is never stored or logged.
+
+### Where a paused session is stored
+
+What happened is in the app's own tables. LangGraph's checkpoints only hold the session's ID
+and next step, and are deleted when a session ends. With SQLite they are in
+`datasetops.checkpoints.db`, next to the database. With PostgreSQL they are in the schema
+`agent_checkpoints` of the same database, so its user needs the right to create a schema.
+This part has not been tested with a real PostgreSQL server yet.
+
+If a checkpoint is missing or damaged, only its session fails. A damaged file is renamed and
+replaced. Keep both files together when you copy or restore the database.
 
 ## Identifier handling
 

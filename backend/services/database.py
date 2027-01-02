@@ -34,8 +34,9 @@ from sqlalchemy.exc import ArgumentError, IntegrityError, OperationalError, SQLA
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
 __all__ = [
-    "Dataset", "IntegrityError", "MigrationError", "OperationalError", "SavedModel",
-    "SQLAlchemyError", "TrainingRun", "read_session", "run_migrations", "write_session",
+    "AgentLLMRequest", "AgentProposal", "AgentSession", "AgentStep", "Dataset", "DatasetParent",
+    "IntegrityError", "MigrationError", "OperationalError", "SavedModel", "SQLAlchemyError",
+    "TrainingRun", "read_session", "run_migrations", "write_session",
 ]
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -127,6 +128,18 @@ class Dataset(Base):
     created_at: Mapped[datetime]
     deleted_at: Mapped[datetime | None]
 
+    origin: Mapped["DatasetParent | None"] = relationship(foreign_keys="DatasetParent.dataset_id")
+
+
+class DatasetParent(Base):
+    """Which dataset another one was made from. Uploaded datasets have no such row."""
+
+    __tablename__ = "dataset_parents"
+
+    dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"), primary_key=True)
+    parent_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"), index=True)
+    removed_rows: Mapped[int]
+
 
 class TrainingRun(Base):
     """One request to train, with everything needed to explain it later."""
@@ -179,6 +192,87 @@ class SavedModel(Base):
     deleted_at: Mapped[datetime | None]
 
     run: Mapped[TrainingRun] = relationship(back_populates="model")
+
+
+class AgentSession(Base):
+    """One conversation with the agent about a dataset and a target.
+
+    This row and the ones below are the record of what happened. The checkpoints only
+    remember where a paused session continues.
+    """
+
+    __tablename__ = "agent_sessions"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"), index=True)
+    dataset_name: Mapped[str]
+    target_column: Mapped[str]
+    requested_task_type: Mapped[str | None] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(30), index=True)  # see agent_store.py
+    use_llm: Mapped[bool]  # whether the user allowed data to leave this computer
+    method: Mapped[str] = mapped_column(String(10))  # llm or rules
+    method_reason: Mapped[str | None]  # why rules are used
+    llm_model: Mapped[str | None]
+    training_dataset_id: Mapped[str | None] = mapped_column(ForeignKey("datasets.id"))
+    run_id: Mapped[str | None] = mapped_column(ForeignKey("training_runs.id"))
+    explanation: Mapped[str | None]
+    explanation_source: Mapped[str | None] = mapped_column(String(10))
+    error: Mapped[str | None]
+    created_at: Mapped[datetime]
+    started_at: Mapped[datetime | None]  # from here on there must be a checkpoint
+    decided_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+
+
+class AgentStep(Base):
+    """Something that happened in a session: a step of the workflow or a tool call."""
+
+    __tablename__ = "agent_steps"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("agent_sessions.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(20))  # step or tool_call
+    name: Mapped[str]
+    details: Mapped[dict[str, Any] | None]
+    result: Mapped[dict[str, Any] | None]
+    error: Mapped[str | None]
+    created_at: Mapped[datetime]
+    finished_at: Mapped[datetime | None]  # empty while a tool call waits
+
+
+class AgentProposal(Base):
+    """An action that the agent suggests, and what the user decided."""
+
+    __tablename__ = "agent_proposals"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("agent_sessions.id"), index=True)
+    position: Mapped[int]
+    action: Mapped[str] = mapped_column(String(30))
+    column_name: Mapped[str | None]
+    reason: Mapped[str]
+    reason_source: Mapped[str] = mapped_column(String(10))  # llm or rules
+    evidence: Mapped[dict[str, Any]]
+    decision: Mapped[str | None] = mapped_column(String(10))  # approve or reject
+    decided_at: Mapped[datetime | None]
+
+
+class AgentLLMRequest(Base):
+    """One request to an LLM, stored before it is sent."""
+
+    __tablename__ = "agent_llm_requests"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("agent_sessions.id"), index=True)
+    purpose: Mapped[str] = mapped_column(String(20))  # investigate or explain
+    model: Mapped[str]
+    sent_to: Mapped[str]
+    body: Mapped[str]  # exactly the text that was sent
+    status: Mapped[str] = mapped_column(String(20))  # sent, answered, failed or interrupted
+    response: Mapped[str | None]
+    error: Mapped[str | None]
+    duration_ms: Mapped[int | None]
+    created_at: Mapped[datetime]
 
 
 def database_url() -> URL:

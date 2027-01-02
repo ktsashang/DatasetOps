@@ -179,6 +179,12 @@ def train_and_record(
     return result
 
 
+def _count_waiting(session: Session) -> int:
+    return session.scalar(
+        select(func.count()).select_from(TrainingRun).where(TrainingRun.status == "queued")
+    )
+
+
 def queue_run(
     target_column: str,
     task_type: str | None,
@@ -187,13 +193,15 @@ def queue_run(
     *,
     dataset_id: str,
     dataset_name: str,
+    store_with_it: Callable[[Session, str], None] | None = None,
 ) -> str:
-    """Store a run that the worker will train, and return its ID."""
+    """Store a run that the worker will train, and return its ID.
+
+    ``store_with_it`` makes other changes in the same transaction. If it raises an
+    error, there is no run either.
+    """
     with _queue_lock, write_session() as session:
-        waiting = session.scalar(
-            select(func.count()).select_from(TrainingRun).where(TrainingRun.status == "queued")
-        )
-        if waiting >= MAX_WAITING_RUNS:
+        if _count_waiting(session) >= MAX_WAITING_RUNS:
             raise QueueFullError(
                 f"{MAX_WAITING_RUNS} training runs are already waiting. "
                 "Please try again when one of them has started."
@@ -206,7 +214,16 @@ def queue_run(
             status="queued",
         )
         session.add(run)
+        if store_with_it:
+            session.flush()
+            store_with_it(session, run.id)
         return run.id
+
+
+def has_free_place() -> bool:
+    """Return whether another run may wait."""
+    with read_session() as session:
+        return _count_waiting(session) < MAX_WAITING_RUNS
 
 
 def _change_run(session: Session, run_id: str, expected: str, **values: Any) -> bool:

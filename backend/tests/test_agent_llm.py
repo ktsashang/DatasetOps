@@ -150,6 +150,22 @@ def test_invalid_tool_call_is_refused_and_the_llm_is_told(client, llm, bad):
     assert session["method"] == "llm" and len(session["proposals"]) == 2
 
 
+def test_tool_call_of_the_llm_cannot_pose_as_its_proposals(client, llm):
+    """The app records proposals in a step with this name. A tool call can have the same name."""
+    llm.answers = [tool_answer(call("llm_proposed")), *INVESTIGATE]
+
+    session = reach(client, start(client, use_llm=True), "waiting_for_approval", "failed")
+
+    assert session["status"] == "waiting_for_approval", session["error"]
+    first = [step for step in session["steps"] if step["kind"] == "tool_call"][0]
+    assert first["name"] == "llm_proposed"
+    assert first["error"] == "There is no such tool." and first["result"] is None
+    messages = json.loads(llm.bodies[1])["messages"]
+    assert json.loads(messages[-1]["content"]) == {"error": "There is no such tool."}
+    assert session["method"] == "llm" and len(llm.bodies) == 3
+    assert actions(session) == [("remove_duplicates", None), ("exclude_column", "age")]
+
+
 def test_at_most_six_tool_calls(client, llm):
     def answer(body):
         names = {tool["function"]["name"] for tool in body["tools"]}

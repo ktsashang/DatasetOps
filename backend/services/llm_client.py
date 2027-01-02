@@ -42,7 +42,7 @@ class LLM(Protocol):
     """What the agent needs from an LLM. Tests use a fake one."""
 
     model: str
-    host: str
+    host: str  # with scheme and port, such as http://localhost:11434
 
     def complete(self, body: str, seconds: float) -> str:
         """Send a request body unchanged. Return the answer, or raise LLMError."""
@@ -74,6 +74,17 @@ def _check_address(address: str) -> str:
     return address.rstrip("/")
 
 
+def _server_of(address: str) -> str:
+    """Return the scheme, name and port of a checked address, always spelled the same way.
+
+    The path is left out, because some services put a secret there.
+    """
+    parts = urlsplit(address)
+    name = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    is_usual = parts.port in (None, {"http": 80, "https": 443}[parts.scheme])
+    return f"{parts.scheme}://{name}" + ("" if is_usual else f":{parts.port}")
+
+
 def read_settings() -> LLMSettings | None:
     """Read the environment. Return None if no LLM is set up.
 
@@ -95,7 +106,7 @@ class HttpLLM:
     def __init__(self, settings: LLMSettings) -> None:
         self._settings = settings
         self.model = settings.model
-        self.host = urlsplit(settings.base_url).hostname
+        self.host = _server_of(settings.base_url)
 
     def complete(self, body: str, seconds: float) -> str:
         """Send a request body unchanged. Return the answer, or raise LLMError."""

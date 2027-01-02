@@ -7,6 +7,8 @@ refused as a whole if it breaks a rule, because repairing it could change its me
 import re
 from typing import Any
 
+from services.model_trainer import DUPLICATES_KEPT_WARNING
+
 PLACEHOLDERS = {
     "best_model": "the kind of model that won",
     "score_name": "the name of the score",
@@ -20,6 +22,7 @@ PLACEHOLDERS = {
     "removed_rows": "how many duplicate rows were removed before training",
     "warning_count": "how many warnings the result has",
 }
+DUPLICATE_NOTE = "Duplicate rows were kept, so the score may look better than it really is."
 MAX_EXPLANATION_LENGTH = 1500
 MAX_REASON_LENGTH = 300
 
@@ -111,7 +114,7 @@ def explain_by_rules(run: dict[str, Any], removed_rows: int) -> str:
     guess = values["guess_score"] or "not available"
     sentences = [
         f"The best model for {target} is a {values['best_model']}.",
-        f"On {values['test_rows']} test rows that it had not seen, its {values['score_name']} is "
+        f"On {values['test_rows']} held-out test rows, its {values['score_name']} is "
         f"{score}. For simple guessing it is {guess}.",
         f"It learned from {values['train_rows']} rows and uses "
         f"{_count(len(run['features_used'] or []), 'column')}. "
@@ -122,3 +125,12 @@ def explain_by_rules(run: dict[str, Any], removed_rows: int) -> str:
     if run["warnings"]:
         sentences.append(f"Read the {_count(len(run['warnings']), 'warning')} before you rely on it.")
     return " ".join(sentences)
+
+
+def add_duplicate_note(text: str, run: dict[str, Any]) -> str:
+    """Say that the score may look too good, if copies can be in both training and test rows.
+
+    The app adds this itself, because an LLM could leave it out.
+    """
+    was_kept = DUPLICATES_KEPT_WARNING in (run["warnings"] or [])
+    return f"{text} {DUPLICATE_NOTE}" if was_kept and run["status"] == "succeeded" else text

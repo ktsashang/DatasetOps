@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from services import agent_llm
 from services import agent_store as store
 from services.agent_actions import EXCLUDE, INCLUDE, REMOVE, approved_columns, build_proposals
-from services.agent_explainer import explain_by_rules, fill_explanation
+from services.agent_explainer import add_duplicate_note, explain_by_rules, fill_explanation
 from services.agent_llm import MAX_COLUMNS_SENT, AgentStopped, RulesNeeded
 from services.agent_store import ENDED, SessionEndedError
 from services.agent_tools import TOOLS, ToolInputError, run_tool
@@ -298,7 +298,7 @@ class AgentGraph:
                 store.use_rules(session.id, str(problem))
         store.save_explanation(
             session.id,
-            text or explain_by_rules(run, removed),
+            add_duplicate_note(text or explain_by_rules(run, removed), run),
             "llm" if text else "rules",
             run["error"] if run["status"] == "failed" else None,
             was_refused=draft is not None and text is None,

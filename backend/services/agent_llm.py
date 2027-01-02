@@ -36,6 +36,19 @@ NO_CONSENT = "You did not allow an LLM, so nothing was sent from this computer."
 NO_SETTINGS = (
     "No LLM is set up, so rules were used. Set LLM_BASE_URL and LLM_MODEL to use one."
 )
+NOT_SET_UP = "No LLM is set up. To use one, set LLM_BASE_URL and LLM_MODEL before you start the app."
+LLM_CHANGED = (
+    "The server or model of the LLM has changed since you agreed to it, so nothing more was "
+    "sent. Rules were used instead."
+)
+LLM_NOT_RECORDED = (
+    "It was not recorded which server and model you agreed to, so nothing more was sent. "
+    "Rules were used instead."
+)
+SHOWN_LLM_CHANGED = (
+    "The server or model of the LLM has changed, so the agent was not started. "
+    "Please check the new ones and agree again."
+)
 PROPOSE = "propose_actions"
 INVESTIGATE_INSTRUCTIONS = (
     "You help to prepare a table for machine learning. Call the tools to investigate it, then "
@@ -52,7 +65,8 @@ EXPLAIN_INSTRUCTIONS = (
     "Never write a number yourself, neither as digits nor as a word such as 'two' or 'half'. "
     "Where a number or name belongs, write one of the placeholders from the message exactly as "
     "it is, including the braces. The app fills them in. Put a space before each placeholder "
-    "and no unit or percent sign after it. Do not use links, lists or any other formatting."
+    "and no unit or percent sign after it. Do not use links, lists or any other formatting. "
+    "Call the test rows held-out rows, and never claim that the model had not seen them."
 )
 
 
@@ -62,6 +76,10 @@ class AgentStopped(Exception):
 
 class RulesNeeded(Exception):
     """Raised when the LLM cannot be used any more. The message says why."""
+
+
+class LLMChangedError(RuntimeError):
+    """Raised when a user agreed to another server or model than the current one."""
 
 
 class _Function(BaseModel):
@@ -86,17 +104,44 @@ class _Answer(BaseModel):
     choices: list[_Choice]
 
 
-def choose_method(use_llm: bool) -> dict[str, Any]:
-    """Decide whether a new session uses an LLM, and say why if it does not."""
-    if not use_llm:
-        return {"method": "rules", "method_reason": NO_CONSENT}
+def describe_llm() -> dict[str, Any]:
+    """Return what a user must know before agreeing to an LLM. The key is never part of it."""
     try:
-        llm = create_llm()
+        llm, reason = create_llm(), NOT_SET_UP
     except LLMSetupError as error:
-        return {"method": "rules", "method_reason": f"Rules were used. {error}"}
+        llm, reason = None, str(error)
+    return {
+        "available": llm is not None,
+        "server": llm.host if llm else None,
+        "model": llm.model if llm else None,
+        "reason": None if llm else reason,
+    }
+
+
+def choose_method(
+    use_llm: bool, shown: tuple[str | None, str | None] = (None, None)
+) -> tuple[dict[str, Any], dict[str, str] | None]:
+    """Decide whether a new session uses an LLM, and say why if it does not.
+
+    Returns the values of the session, and the server and model to record as agreed.
+    ``shown`` is the server and model that the user saw. If these are no longer the
+    current ones, LLMChangedError is raised.
+    """
+    if not use_llm:
+        return {"method": "rules", "method_reason": NO_CONSENT}, None
+    try:
+        llm, reason = create_llm(), NO_SETTINGS
+    except LLMSetupError as error:
+        llm, reason = None, f"Rules were used. {error}"
+    current = (llm.host, llm.model) if llm else (None, None)
+    if shown != (None, None) and shown != current:
+        raise LLMChangedError(SHOWN_LLM_CHANGED)
     if llm is None:
-        return {"method": "rules", "method_reason": NO_SETTINGS}
-    return {"method": "llm", "llm_model": llm.model}
+        return {"method": "rules", "method_reason": reason}, None
+    return (
+        {"method": "llm", "llm_model": llm.model},
+        {"llm_server": llm.host, "llm_model": llm.model},
+    )
 
 
 # Sending
@@ -153,13 +198,10 @@ def _failed_tries(requests: list[AgentLLMRequest], purpose: str) -> list[AgentLL
     return failed
 
 
-def _ask(
-    session: AgentSession, purpose: str, content: dict[str, Any],
-    read: Callable[[_Message], Any], is_stopping: Callable[[], bool],
-) -> Any:
-    """Send a request within the limits. Return what ``read`` makes of the answer.
+def _agreed_llm(session: AgentSession) -> LLM:
+    """Return the LLM that the user agreed to. Raise RulesNeeded if it is not the current one.
 
-    ``read`` raises ValueError if the answer cannot be used.
+    The returned object keeps its address and model, so what was compared is what is used.
     """
     if not session.use_llm:
         raise RulesNeeded(NO_CONSENT)
@@ -169,13 +211,30 @@ def _ask(
         raise RulesNeeded(str(error)) from None
     if llm is None:
         raise RulesNeeded(NO_SETTINGS)
-    body = json.dumps(
-        {"model": llm.model, "max_tokens": MAX_ANSWER_TOKENS, **content}, ensure_ascii=False
-    )
-    if len(body.encode()) > MAX_REQUEST_BYTES:
-        raise RulesNeeded("There was too much to send to the LLM, so rules were used.")
+    agreed = store.agreed_llm(session.id)
+    if agreed is None:
+        raise RulesNeeded(LLM_NOT_RECORDED)
+    if agreed != (llm.host, llm.model):
+        raise RulesNeeded(LLM_CHANGED)
+    return llm
 
+
+def _ask(
+    session: AgentSession, purpose: str, content: dict[str, Any],
+    read: Callable[[_Message], Any], is_stopping: Callable[[], bool],
+) -> Any:
+    """Send a request within the limits. Return what ``read`` makes of the answer.
+
+    ``read`` raises ValueError if the answer cannot be used.
+    """
     while True:
+        # Compared before every try, because the settings can change in between.
+        llm = _agreed_llm(session)
+        body = json.dumps(
+            {"model": llm.model, "max_tokens": MAX_ANSWER_TOKENS, **content}, ensure_ascii=False
+        )
+        if len(body.encode()) > MAX_REQUEST_BYTES:
+            raise RulesNeeded("There was too much to send to the LLM, so rules were used.")
         requests = store.llm_requests(session.id)
         failed = _failed_tries(requests, purpose)
         if len(failed) >= MAX_TRIES:

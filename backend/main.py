@@ -11,6 +11,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.concurrency import run_in_threadpool
 from agent_routes import router as agent_router
 from services import database, predictor, training_worker
+from services.agent_llm import LLMChangedError
 from services.agent_sessions import TooManySessionsError
 from services.agent_store import SessionConflictError, SessionNotFoundError
 from services.agent_worker import AgentWorker
@@ -152,8 +153,9 @@ def queue_full(_: Request, error: Exception) -> JSONResponse:
 
 
 @app.exception_handler(SessionConflictError)
+@app.exception_handler(LLMChangedError)
 def conflict(_: Request, error: Exception) -> JSONResponse:
-    """Answer requests that come too late, or contradict an earlier one."""
+    """Answer requests that come too late, or no longer fit what is true now."""
     return JSONResponse({"detail": str(error)}, status_code=409)
 
 
@@ -231,49 +233,6 @@ async def validate_uploaded_dataset(
     }
 
 
-@app.post("/datasets/find-duplicates", tags=["Datasets"])
-async def find_uploaded_dataset_duplicates(file: UploadFile = File(...)):
-    try:
-        # Compare the text, because 007 and 7 are different codes.
-        parsed_upload = await read_csv_upload(file, as_text=True)
-    except CSVServiceError as error:
-        raise csv_http_error(error) from error
-
-    return {
-        "message": "Duplicate rows identified.",
-        "filename": parsed_upload.filename,
-        **await run_in_threadpool(find_duplicate_rows, parsed_upload.dataframe),
-    }
-
-
-@app.post("/datasets/remove-duplicates", tags=["Datasets"])
-async def remove_uploaded_dataset_duplicates(
-    file: UploadFile = File(...),
-    approved: bool = Form(...),
-):
-    try:
-        # Compare the text, because 007 and 7 are different codes.
-        parsed_upload = await read_csv_upload(file, as_text=True)
-    except CSVServiceError as error:
-        raise csv_http_error(error) from error
-
-    try:
-        cleaned_df, removed_count = await run_in_threadpool(
-            remove_duplicate_rows,
-            parsed_upload.dataframe,
-            approved=approved,
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-
-    return {
-        "message": "Approved duplicate rows removed successfully.",
-        "filename": parsed_upload.filename,
-        "removed_count": removed_count,
-        "cleaned_csv": await run_in_threadpool(cleaned_df.to_csv, index=False),
-    }
-
-
 @app.post("/datasets/analyze-quality", tags=["Datasets"])
 async def analyze_uploaded_dataset_quality(
     file: UploadFile = File(...),
@@ -323,74 +282,6 @@ async def profile_uploaded_dataset_columns(
     }
 
 
-@app.post("/datasets/recommend-cleaning", tags=["Datasets"])
-async def recommend_uploaded_dataset_cleaning(
-    file: UploadFile = File(...),
-    target_column: str | None = Form(default=None),
-):
-    try:
-        parsed_upload = await read_csv_upload(file)
-    except CSVServiceError as error:
-        raise csv_http_error(error) from error
-
-    requested_target = (
-        target_column
-        if target_column is not None and target_column.strip()
-        else None
-    )
-    try:
-        cleaning_recommendations = await run_in_threadpool(
-            recommend_missing_value_treatment,
-            parsed_upload.dataframe,
-            target_column=requested_target,
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-
-    return {
-        "message": "Missing-value treatment recommendations generated.",
-        "filename": parsed_upload.filename,
-        "cleaning_recommendations": cleaning_recommendations,
-    }
-@app.post("/datasets/apply-cleaning", tags=["Datasets"])
-async def apply_uploaded_dataset_cleaning(
-    file: UploadFile = File(...),
-    target_column: str = Form(...),
-    approved_columns: list[str] = Form(...),
-):
-    try:
-        parsed_upload = await read_csv_upload(file, keep_original=True)
-    except CSVServiceError as error:
-        raise csv_http_error(error) from error
-
-    # The /docs page can send several items as one comma-separated value
-    columns = parsed_upload.dataframe.columns
-    if len(approved_columns) == 1 and approved_columns[0] not in columns:
-        approved_columns = [
-            name.strip() for name in approved_columns[0].split(",")
-        ]
-
-    try:
-        cleaned_df, changes = await run_in_threadpool(
-            apply_approved_cleaning,
-            parsed_upload.dataframe,
-            approved_columns=approved_columns,
-            target_column=target_column,
-        )
-        cleaned_text = await run_in_threadpool(
-            fill_original_text, parsed_upload.original, parsed_upload.dataframe, cleaned_df
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-
-    return {
-        "message": "Approved cleaning operations applied successfully.",
-        "filename": parsed_upload.filename,
-        "changes": changes,
-        "cleaned_csv": await run_in_threadpool(cleaned_text.to_csv, index=False),
-    }
-
-
 @app.post("/datasets/analyze-target", tags=["Datasets"])
 async def analyze_uploaded_dataset_target(
     file: UploadFile = File(...),
@@ -434,12 +325,87 @@ class TrainingChoices:
 Choices = Annotated[TrainingChoices, Depends()]
 
 
-async def read_upload(file: UploadFile) -> ParsedCSVUpload:
+async def read_upload(
+    file: UploadFile, as_text: bool = False, keep_original: bool = False
+) -> ParsedCSVUpload:
     """Parse an uploaded file, or answer with the matching HTTP error."""
     try:
-        return await read_csv_upload(file)
+        return await read_csv_upload(file, as_text, keep_original)
     except CSVServiceError as error:
         raise csv_http_error(error) from error
+
+
+async def find_duplicates(csv_file: ParsedCSVUpload) -> dict:
+    """Count the duplicate rows of a file that was read as text."""
+    return {
+        "message": "Duplicate rows identified.",
+        "filename": csv_file.filename,
+        **await run_in_threadpool(find_duplicate_rows, csv_file.dataframe),
+    }
+
+
+async def remove_duplicates(csv_file: ParsedCSVUpload, approved: bool) -> dict:
+    """Return a copy without duplicate rows. The file must have been read as text."""
+    try:
+        cleaned_df, removed_count = await run_in_threadpool(
+            remove_duplicate_rows, csv_file.dataframe, approved=approved
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        "message": "Approved duplicate rows removed successfully.",
+        "filename": csv_file.filename,
+        "removed_count": removed_count,
+        "cleaned_csv": await run_in_threadpool(cleaned_df.to_csv, index=False),
+    }
+
+
+async def recommend_cleaning(csv_file: ParsedCSVUpload, target_column: str | None) -> dict:
+    """Suggest how the blanks of each column could be filled."""
+    requested_target = target_column if target_column and target_column.strip() else None
+    try:
+        cleaning_recommendations = await run_in_threadpool(
+            recommend_missing_value_treatment, csv_file.dataframe, target_column=requested_target
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        "message": "Missing-value treatment recommendations generated.",
+        "filename": csv_file.filename,
+        "cleaning_recommendations": cleaning_recommendations,
+    }
+
+
+async def apply_cleaning(
+    csv_file: ParsedCSVUpload, target_column: str, approved_columns: list[str]
+) -> dict:
+    """Return a copy with filled blanks. The file must have been read with its original."""
+    # The /docs page can send several items as one comma-separated value
+    columns = csv_file.dataframe.columns
+    if len(approved_columns) == 1 and approved_columns[0] not in columns:
+        approved_columns = [name.strip() for name in approved_columns[0].split(",")]
+
+    try:
+        cleaned_df, changes = await run_in_threadpool(
+            apply_approved_cleaning,
+            csv_file.dataframe,
+            approved_columns=approved_columns,
+            target_column=target_column,
+        )
+        cleaned_text = await run_in_threadpool(
+            fill_original_text, csv_file.original, csv_file.dataframe, cleaned_df
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    return {
+        "message": "Approved cleaning operations applied successfully.",
+        "filename": csv_file.filename,
+        "changes": changes,
+        "cleaned_csv": await run_in_threadpool(cleaned_text.to_csv, index=False),
+    }
 
 
 async def make_plan(csv_file: ParsedCSVUpload, choices: TrainingChoices) -> Any:
@@ -526,6 +492,38 @@ async def save_model(
     return {"message": "Model saved.", "saved_model": saved_model}
 
 
+@app.post("/datasets/find-duplicates", tags=["Datasets"])
+async def find_uploaded_dataset_duplicates(file: UploadFile = File(...)):
+    # Compare the text, because 007 and 7 are different codes.
+    return await find_duplicates(await read_upload(file, as_text=True))
+
+
+@app.post("/datasets/remove-duplicates", tags=["Datasets"])
+async def remove_uploaded_dataset_duplicates(
+    file: UploadFile = File(...),
+    approved: bool = Form(...),
+):
+    return await remove_duplicates(await read_upload(file, as_text=True), approved)
+
+
+@app.post("/datasets/recommend-cleaning", tags=["Datasets"])
+async def recommend_uploaded_dataset_cleaning(
+    file: UploadFile = File(...),
+    target_column: str | None = Form(default=None),
+):
+    return await recommend_cleaning(await read_upload(file), target_column)
+
+
+@app.post("/datasets/apply-cleaning", tags=["Datasets"])
+async def apply_uploaded_dataset_cleaning(
+    file: UploadFile = File(...),
+    target_column: str = Form(...),
+    approved_columns: list[str] = Form(...),
+):
+    csv_file = await read_upload(file, keep_original=True)
+    return await apply_cleaning(csv_file, target_column, approved_columns)
+
+
 @app.post("/datasets/plan", tags=["Datasets"])
 async def plan_uploaded_dataset_training(choices: Choices, file: UploadFile = File(...)):
     return await make_plan(await read_upload(file), choices)
@@ -571,6 +569,35 @@ async def get_dataset(dataset_id: str):
 async def remove_dataset(dataset_id: str):
     await run_in_threadpool(delete_dataset, dataset_id)
     return {"message": "Dataset deleted. Its run history is kept."}
+
+
+# A saved dataset never changes. The cleaned copy is only part of the answer.
+@app.post("/datasets/{dataset_id}/find-duplicates", tags=["Saved datasets"])
+async def find_saved_dataset_duplicates(dataset_id: str):
+    return await find_duplicates(await run_in_threadpool(read_dataset, dataset_id, as_text=True))
+
+
+@app.post("/datasets/{dataset_id}/remove-duplicates", tags=["Saved datasets"])
+async def remove_saved_dataset_duplicates(dataset_id: str, approved: bool = Form(...)):
+    csv_file = await run_in_threadpool(read_dataset, dataset_id, as_text=True)
+    return await remove_duplicates(csv_file, approved)
+
+
+@app.post("/datasets/{dataset_id}/recommend-cleaning", tags=["Saved datasets"])
+async def recommend_saved_dataset_cleaning(
+    dataset_id: str, target_column: str | None = Form(default=None)
+):
+    return await recommend_cleaning(await run_in_threadpool(read_dataset, dataset_id), target_column)
+
+
+@app.post("/datasets/{dataset_id}/apply-cleaning", tags=["Saved datasets"])
+async def apply_saved_dataset_cleaning(
+    dataset_id: str,
+    target_column: str = Form(...),
+    approved_columns: list[str] = Form(...),
+):
+    csv_file = await run_in_threadpool(read_dataset, dataset_id, keep_original=True)
+    return await apply_cleaning(csv_file, target_column, approved_columns)
 
 
 @app.post("/datasets/{dataset_id}/plan", tags=["Saved datasets"])

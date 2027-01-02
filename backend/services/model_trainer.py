@@ -56,6 +56,7 @@ MIN_LABELLED_ROWS = 50
 MIN_ROWS_PER_CLASS = 5
 # Fewer equal rows than this are usually chance, and hardly change a score.
 MIN_COPIED_SHARE = 0.05
+DUPLICATES_KEPT_WARNING = "Duplicate rows can make scores look better than they are."
 # The scores square the errors, and larger numbers would overflow.
 MAX_TARGET_SIZE = 1e100
 TEST_SIZE = 0.2
@@ -614,7 +615,7 @@ def prepare_training_data(
             "Copies would make the scores look better than they are."
         )
     elif data.duplicated().any():
-        later_warnings.append("Duplicate rows can make scores look better than they are.")
+        later_warnings.append(DUPLICATES_KEPT_WARNING)
     # train_test_split rounds the number of test rows up in the same way.
     if math.ceil(len(target) * TEST_SIZE) < 30:
         later_warnings.append("Fewer than 30 test rows, so scores may change a lot.")

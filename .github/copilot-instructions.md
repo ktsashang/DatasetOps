@@ -78,7 +78,9 @@ The developer is learning software engineering and aiml engineering. Explain imp
 - backend/migrations/, backend/alembic.ini: database migrations, applied at startup
 - backend/models/, backend/datasets/, backend/datasetops.db: saved data, created by the
   app and ignored by Git
-- backend/static/index.html: the web page
+- backend/static/index.html: the web page. Names and texts are only added as plain text,
+  never as HTML.
+- backend/.env.example: the possible settings, without values. The real .env is ignored by Git.
 - backend/tests/: the test suite. conftest.py gives every test temporary storage.
   server_app.py is the app for tests that start a real server process.
 - backend/benchmarks/: slow measurements that are not part of the tests

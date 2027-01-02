@@ -150,9 +150,9 @@ through the API.
 ```mermaid
 flowchart TD
   S([POST /agent/sessions]) --> C[Choose a tool]
-  C -->|tool call| T[Run a read-only tool]
+  C -->|tool call, or a tool that the rules still need| T[Run a read-only tool]
   T --> C
-  C -->|done, or 6 tool calls| P[Propose actions]
+  C -->|nothing is missing| P[Propose actions of the LLM and the rules]
   P --> A{{You approve or reject each action}}
   A --> D[Apply to a new dataset]
   D --> Q[Add to the training queue]
@@ -177,6 +177,9 @@ At the steps with pointed sides, the session is only stored. No thread waits for
 - **Actions:** the agent can only propose to remove exact duplicate rows, and to include or
   exclude a column under the rules in "Choosing the columns yourself". Blanks are never
   filled in the dataset, because that would leak test data into training.
+- **Rules are a safety net.** With an LLM, the rules still look for duplicate rows and for
+  columns that need a review, and add what the LLM left out. `found_by` says who found a
+  proposal: `llm`, `rules` or `both`. It is empty in sessions from before this was recorded.
 - **Decisions** must cover every proposal, and are tried on the data first. If the approved
   actions cannot be trained together, the answer is status 400 and you can decide again.
   Sending the same decisions twice changes nothing. Different ones get status 409.
@@ -218,18 +221,29 @@ LLM_API_KEY=                             # only if the server needs one
   from before this was recorded use rules. With `llm_server` and `llm_model` you say what you
   have seen: if that is no longer true, the answer is status 409 and no session starts.
 - **The LLM gets** column names, types, counts, percentages, and reasons and warnings written
-  by this app. It never gets rows, cell values or the filename. `llm_requests` in a session
+  by this app. The first request already has the names, the training plan and the columns that
+  are left out, for at most 60 columns. The rules use all columns. The LLM never gets rows, cell
+  values or the filename. `llm_requests` in a session
   shows exactly what was sent. If a CSV has no header, its first row becomes the names, so
   do not use an LLM with such a file.
 - **The LLM cannot change anything.** It can call five read-only tools and propose actions by
   column ID. The server checks each proposal, and you decide. Its reasons are still text from
   a model that may have read a misleading column name, so check the evidence.
+- **If the LLM and the rules suggest the same column change**, it is shown once, with the LLM's
+  reason if that is allowed, and the rules' finding as evidence. If they disagree about a
+  column, only the rules' proposal is shown. Removing duplicates always has the app's text.
+- **Refused suggestions** are listed in `refused_suggestions`, and on the page under
+  "Suggestions the app refused". The app writes the reasons, such as "This column is already
+  left out.", and never repeats the LLM's text there.
 - **The LLM never writes numbers.** It is not told any score, and writes placeholders such as
   `{test_score}` that the server fills in. Text with a digit, a number word, a link or an
-  unknown placeholder is replaced by the rule-based explanation. Words without numbers, such
-  as "excellent", are not checked.
+  unknown placeholder is replaced by the rule-based explanation, and `explanation_note` says
+  why. Words without numbers, such as "excellent", are not checked. Before the check, two
+  unusual hyphens (U+2010, U+2011) and two unusual spaces (U+00A0, U+202F) become ordinary ones.
+  `llm_requests` keeps the original answer.
 - **Limits per session:** 6 tool calls, 10 requests, 30 seconds per request and 120 seconds in
-  total. They are counted in the database, so a restart does not reset them.
+  total. They are counted in the database, so a restart does not reset them. Tools that the
+  server runs by itself do not count. Several tool calls in one answer need only one request.
 - **The address** must use https, except for localhost. Redirects, proxies and `.netrc` files
   are ignored, so the key only goes to that address. The key is never stored or logged.
 

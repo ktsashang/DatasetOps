@@ -252,6 +252,8 @@ class AgentProposal(Base):
     column_name: Mapped[str | None]
     reason: Mapped[str]
     reason_source: Mapped[str] = mapped_column(String(10))  # llm or rules
+    # llm, rules or both. Empty in sessions from before this was recorded.
+    found_by: Mapped[str | None] = mapped_column(String(10))
     evidence: Mapped[dict[str, Any]]
     decision: Mapped[str | None] = mapped_column(String(10))  # approve or reject
     decided_at: Mapped[datetime | None]

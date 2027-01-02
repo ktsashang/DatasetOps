@@ -2,7 +2,9 @@
 
 import pytest
 
-from services.agent_explainer import PLACEHOLDERS, check_reason, explain_by_rules, fill_explanation
+from services.agent_explainer import (
+    PLACEHOLDERS, check_reason, explain_by_rules, fill_explanation, use_plain_characters,
+)
 
 RUN = {
     "status": "succeeded", "error": None, "target_column": "churn", "best_model": "random_forest",
@@ -53,6 +55,10 @@ def test_every_placeholder_can_be_filled():
     "See https://evil.example.", "See www.evil.example.", "See evil.example now.", "See evil.com/x.",
     "[click](here)", "<b>good</b>", "Write to me@evil.",
     "", "   ", "word " * 400,
+    "It reached 90%.", "It reached \uff19\uff19.", "It reached \u00bd.", "It reached x\u20112.",
+    "The score is \u2011{test_score}.", "The score is {test_score}\u00a0%.", "The score is {test_score}\u2011fold.",
+    # Other unusual hyphens and invisible characters stay refused.
+    "It is well\u2212known.", "It is well\u00adknown.", "It is well\u2012known.", "It is well\u2060known.",
 ])
 def test_text_that_breaks_a_rule_is_refused(text):
     assert fill_explanation(text, RUN, removed_rows=0) is None
@@ -102,3 +108,28 @@ def test_rules_explain_a_score_that_could_not_be_calculated():
 ])
 def test_reasons_follow_the_same_rules_without_placeholders(text, accepted):
     assert check_reason(text) is accepted
+
+
+def test_real_answer_with_an_unusual_hyphen_is_accepted():
+    """Groq's gpt-oss-120b wrote this, and it was refused because of one character."""
+    text = (
+        "The model that performed best is {best_model}. After removing {removed_rows} duplicate rows, it "
+        "learned from {train_rows} rows using {columns_used} columns while {columns_left_out} columns were "
+        "left out. When we checked its performance on the {test_rows} held-out rows, it achieved a "
+        "{score_name} of {test_score} compared with {guess_score} for simple guessing, and during "
+        "cross\u2011validation it averaged {cv_score}. There were {warning_count} warnings to review."
+    )
+
+    assert fill_explanation(text, RUN, removed_rows=15) == (
+        "The model that performed best is random forest. After removing 15 duplicate rows, it "
+        "learned from 96 rows using 2 columns while 1 columns were "
+        "left out. When we checked its performance on the 24 held-out rows, it achieved a "
+        "balanced accuracy of 0.9123 compared with 0.5 for simple guessing, and during "
+        "cross-validation it averaged 0.9. There were 1 warnings to review."
+    )
+
+
+def test_only_four_characters_are_replaced():
+    assert use_plain_characters("a\u2010b\u2011c\u00a0d\u202fe") == "a-b-c d e"
+    others = "\u2012\u2212\u00ad\u2009\u3000\u200b\uff19\u00bd\u2460\u2019"
+    assert use_plain_characters(others) == others

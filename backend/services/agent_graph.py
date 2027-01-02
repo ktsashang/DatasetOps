@@ -21,11 +21,20 @@ from sqlalchemy.orm import Session
 
 from services import agent_llm
 from services import agent_store as store
-from services.agent_actions import EXCLUDE, INCLUDE, REMOVE, approved_columns, build_proposals
-from services.agent_explainer import add_duplicate_note, explain_by_rules, fill_explanation
-from services.agent_llm import MAX_COLUMNS_SENT, AgentStopped, RulesNeeded
+from services.agent_actions import (
+    EXCLUDE,
+    INCLUDE,
+    PLAN,
+    REMOVE,
+    TOOLS_FOR_RULES,
+    approved_columns,
+    build_proposals,
+    missing_tools,
+)
+from services.agent_explainer import add_duplicate_note, check_explanation, explain_by_rules
+from services.agent_llm import AgentStopped, RulesNeeded
 from services.agent_store import ENDED, SessionEndedError
-from services.agent_tools import TOOLS, ToolInputError, run_tool
+from services.agent_tools import MAX_COLUMNS_SENT, TOOLS, ToolInputError, run_tool
 from services.database import (
     AgentSession,
     AgentStep,
@@ -92,12 +101,12 @@ class AgentGraph:
             graph.add_node(node.__name__, self._guard(node))
         for name, targets in {
             "choose_tool": ["run_tool", "propose"],
-            "propose": ["choose_tool", "approve"],
             "queue_training": ["wait_for_place", "wait_for_training"],
         }.items():
             graph.add_conditional_edges(name, lambda state: state["next"], targets)
         graph.add_edge(START, "choose_tool")
         graph.add_edge("run_tool", "choose_tool")
+        graph.add_edge("propose", "approve")
         graph.add_edge("approve", "apply")
         graph.add_edge("apply", "queue_training")
         graph.add_edge("wait_for_place", "queue_training")
@@ -134,7 +143,11 @@ class AgentGraph:
     # Investigate and propose
 
     def choose_tool(self, state: State) -> State:
-        """Store the next tool calls, or go on to the proposals."""
+        """Store the next tool calls, or go on to the proposals.
+
+        Whoever investigates, the server runs every tool that the rules need and that is
+        still missing. So an LLM that fails or stops early cannot hide a problem.
+        """
         session = self._load(state)
         if session.status != "investigating":
             return {"next": "propose"}
@@ -145,23 +158,30 @@ class AgentGraph:
         calls = store.tool_calls(session.id)
         if any(call.finished_at is None for call in calls):
             return {"next": "run_tool"}
+        needed = tuple(TOOLS)  # without an LLM, the rules look at everything
         if session.method == "llm":
-            if store.llm_proposals(session.id) is not None:
-                return {"next": "propose"}
-            try:
-                wanted, actions = agent_llm.choose_next(session, calls, self._is_stopping)
-            except RulesNeeded as problem:
-                store.use_rules(session.id, str(problem))
-            else:
-                if actions is not None:
+            if missing_tools(calls, (PLAN,)):
+                return self._run_by_rules(session, [PLAN])
+            needed = TOOLS_FOR_RULES
+            if store.llm_proposals(session.id) is None:
+                try:
+                    wanted, actions = agent_llm.choose_next(session, calls, self._is_stopping)
+                except RulesNeeded as problem:
+                    store.use_rules(session.id, str(problem))
+                    needed = tuple(TOOLS)
+                else:
+                    if actions is None:
+                        store.add_tool_calls(session.id, wanted, "llm")
+                        return {"next": "run_tool"}
                     store.add_llm_proposals(session.id, actions)
-                    return {"next": "propose"}
-                store.add_tool_calls(session.id, wanted, "llm")
-                return {"next": "run_tool"}
-        elif any(call.details["chosen_by"] == "rules" for call in calls):
-            return {"next": "propose"}
+        missing = missing_tools(calls, needed)
+        return self._run_by_rules(session, missing) if missing else {"next": "propose"}
+
+    @staticmethod
+    def _run_by_rules(session: AgentSession, names: list[str]) -> State:
+        """Store tool calls that the server makes by itself."""
         store.add_tool_calls(
-            session.id, [{"name": name, "arguments": {}} for name in TOOLS], "rules"
+            session.id, [{"name": name, "arguments": {}} for name in names], "rules"
         )
         return {"next": "run_tool"}
 
@@ -200,16 +220,11 @@ class AgentGraph:
         """Store the proposals that follow the rules, and wait for a person."""
         session = self._load(state)
         if session.status != "investigating":
-            return {"next": "approve"}
+            return {}
         actions = store.llm_proposals(session.id) if session.method == "llm" else None
-        proposals = build_proposals(session, store.tool_calls(session.id), actions)
-        if actions and not proposals:
-            store.use_rules(
-                session.id, "No action that the LLM proposed was allowed. Rules were used instead."
-            )
-            return {"next": "choose_tool"}
-        store.save_proposals(session.id, proposals)
-        return {"next": "approve"}
+        proposals, refused = build_proposals(session, store.tool_calls(session.id), actions)
+        store.save_proposals(session.id, proposals, refused)
+        return {}
 
     def approve(self, state: State) -> State:
         """Pause until the user's decisions are in the database."""
@@ -289,18 +304,24 @@ class AgentGraph:
         run = view_run(session.run_id)
         was_copied = session.training_dataset_id != session.dataset_id
         removed = store.removed_rows(session.training_dataset_id) if was_copied else 0
-        text = draft = None
+        text = note = None
         if run["status"] == "succeeded" and session.method == "llm":
             try:
                 draft = agent_llm.write_explanation(session, run, removed, self._is_stopping)
-                text = fill_explanation(draft, run, removed)
+                text, problem = check_explanation(draft, run, removed)
+                if problem:
+                    note = (
+                        f"The app refused the text of the LLM, because {problem}, so rules wrote "
+                        "the explanation."
+                    )
             except RulesNeeded as problem:
-                store.use_rules(session.id, str(problem))
+                note = str(problem)
+                store.use_rules(session.id, note)
         store.save_explanation(
             session.id,
             add_duplicate_note(text or explain_by_rules(run, removed), run),
             "llm" if text else "rules",
             run["error"] if run["status"] == "failed" else None,
-            was_refused=draft is not None and text is None,
+            note=note,
         )
         return {}

@@ -32,6 +32,7 @@ BEFORE_TRAINING = ("investigating", "waiting_for_approval", "applying", "waiting
 # The agent thread works on these. In the other ones it waits for a person or a run.
 WORKING = ("investigating", "applying", "waiting_for_queue", "training", "explaining")
 LLM_PROPOSALS = "llm_proposed"
+CREATED = "created"
 LLM_TEXT_REFUSED = (
     "The text of the LLM had a number, a link, an unknown placeholder or unusual characters, "
     "so rules wrote the explanation."
@@ -99,8 +100,13 @@ def add_step(
     ))
 
 
-def create(check: Callable[[Session], None], **values: Any) -> str:
-    """Store a new session and return its ID. ``check`` may refuse it with an error."""
+def create(
+    check: Callable[[Session], None], agreed_llm: dict[str, str] | None = None, **values: Any
+) -> str:
+    """Store a new session and return its ID. ``check`` may refuse it with an error.
+
+    ``agreed_llm`` is the server and model that data may be sent to.
+    """
     session_id = uuid.uuid4().hex
     with write_session() as session:
         check(session)
@@ -108,8 +114,29 @@ def create(check: Callable[[Session], None], **values: Any) -> str:
             id=session_id, status="investigating", created_at=utc_now(), **values
         ))
         session.flush()
-        add_step(session, session_id, "created")
+        add_step(session, session_id, CREATED, agreed_llm)
     return session_id
+
+
+def _agreed_llm(session: Session, session_id: str) -> tuple[str, str] | None:
+    details = session.scalar(
+        select(AgentStep.details)
+        .where(
+            AgentStep.session_id == session_id,
+            AgentStep.kind == "step",  # an LLM can call a tool with any name
+            AgentStep.name == CREATED,
+        )
+        .order_by(AgentStep.id)
+        .limit(1)
+    ) or {}
+    server, model = details.get("llm_server"), details.get("llm_model")
+    return (server, model) if server and model else None
+
+
+def agreed_llm(session_id: str) -> tuple[str, str] | None:
+    """Return the server and model that the user agreed to, or None if that is unknown."""
+    with read_session() as session:
+        return _agreed_llm(session, session_id)
 
 
 def count_status(session: Session, status: str) -> int:
@@ -203,7 +230,11 @@ def llm_proposals(session_id: str) -> list[Any] | None:
     with read_session() as session:
         details = session.scalar(
             select(AgentStep.details)
-            .where(AgentStep.session_id == session_id, AgentStep.name == LLM_PROPOSALS)
+            .where(
+                AgentStep.session_id == session_id,
+                AgentStep.kind == "step",  # an LLM can call a tool with any name
+                AgentStep.name == LLM_PROPOSALS,
+            )
             .order_by(AgentStep.id.desc())
             .limit(1)
         )
@@ -428,8 +459,10 @@ def view(session_id: str) -> dict[str, Any]:
             .where(AgentLLMRequest.session_id == session_id)
             .order_by(AgentLLMRequest.id)
         )
+        agreed = _agreed_llm(session, session_id)
         return {
             **_describe_briefly(found),
+            "llm_server": agreed[0] if agreed else None,
             "explanation": found.explanation,
             "explanation_source": found.explanation_source,
             "proposals": [_describe_proposal(item) for item in _proposals(session, session_id)],

@@ -117,9 +117,11 @@ def read_dataset_file(dataset_id: str) -> tuple[bytes, str]:
         raise DatasetNotFoundError("The file of this dataset is missing.") from None
 
 
-def read_dataset(dataset_id: str, as_text: bool = False) -> ParsedCSVUpload:
+def read_dataset(
+    dataset_id: str, as_text: bool = False, keep_original: bool = False
+) -> ParsedCSVUpload:
     """Read a saved file exactly as if it had just been uploaded."""
-    return parse_csv_contents(*read_dataset_file(dataset_id), as_text=as_text)
+    return parse_csv_contents(*read_dataset_file(dataset_id), as_text, keep_original)
 
 
 def view_dataset(dataset_id: str) -> dict[str, Any]:

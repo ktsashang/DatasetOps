@@ -32,23 +32,28 @@ def _check_count(session: Session) -> None:
 
 
 def start_session(
-    dataset_id: str, target_column: str, task_type: str | None, use_llm: bool
+    dataset_id: str, target_column: str, task_type: str | None, use_llm: bool,
+    shown_llm: tuple[str | None, str | None] = (None, None),
 ) -> str:
     """Store a new session for the agent and return its ID.
 
-    Raises ValueError if the dataset could not be trained anyway.
+    ``shown_llm`` is the server and model that the user saw when agreeing. Raises
+    LLMChangedError if they are not the current ones, and ValueError if the dataset
+    could not be trained anyway.
     """
+    method, agreed_llm = choose_method(use_llm, shown_llm)
     csv_file = read_dataset(dataset_id)
     prepare_training_data(csv_file.dataframe, target_column, task_type)
     with _start_lock:
         return store.create(
             _check_count,
+            agreed_llm,
             dataset_id=dataset_id,
             dataset_name=csv_file.filename,
             target_column=target_column,
             requested_task_type=task_type,
             use_llm=use_llm,
-            **choose_method(use_llm),
+            **method,
         )
 
 

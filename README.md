@@ -34,7 +34,31 @@ python -m uvicorn main:app
 ```
 
 Open the interactive API documentation at
-[http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+[http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs), or the web page at
+[http://127.0.0.1:8000/app](http://127.0.0.1:8000/app).
+
+### Settings in a .env file
+
+The app needs no settings. To use PostgreSQL or an LLM, copy the example once and fill in
+your values:
+
+```bash
+cp .env.example .env
+chmod 600 .env
+```
+
+The app does not read `.env` by itself. Load it in the same terminal, from `backend/`,
+each time before you start the app:
+
+```bash
+set -a; source .env; set +a
+python -m uvicorn main:app
+```
+
+`set -a` passes every setting on to programs that you start, and `set +a` ends that. Put a
+value in single quotes if it has spaces or characters such as `$`, `&` or `#`. After a
+change, load the file and start the app again. Git ignores `.env` but not `.env.example`, so
+never put a real value into the example.
 
 ## Saved datasets, runs and models
 
@@ -47,6 +71,7 @@ in a database. The CSV and model files stay on disk in `backend/datasets/` and
 | `POST /datasets`, `GET /datasets` | Save a CSV, or list the saved ones |
 | `GET /datasets/{id}`, `DELETE /datasets/{id}` | View or delete a dataset |
 | `POST /datasets/{id}/plan`, `/train-baseline`, `/compare-models`, `/save-model` | Same as the endpoints that take a file |
+| `POST /datasets/{id}/find-duplicates`, `/remove-duplicates`, `/recommend-cleaning`, `/apply-cleaning` | The same. They return a cleaned copy and never change the dataset |
 | `POST /runs` | Train a saved dataset in the background |
 | `GET /runs`, `GET /runs/{id}` | List the training history, or view one run |
 | `GET /models`, `DELETE /models/{id}` | List or delete models |
@@ -119,7 +144,8 @@ twice, because the second copy would mark the training runs of the first one as 
 ## AI agent
 
 The agent looks at a saved dataset, proposes changes, waits for your decision, trains, and
-explains the result. It works without an LLM, and it has no web page yet.
+explains the result. It works without an LLM. Use it on the web page under "AI agent", or
+through the API.
 
 ```mermaid
 flowchart TD
@@ -142,7 +168,8 @@ At the steps with pointed sides, the session is only stored. No thread waits for
 
 | Endpoint | What it does |
 |---|---|
-| `POST /agent/sessions` | Starts a session: `dataset_id`, `target_column`, optional `task_type` and `use_llm` (default `false`) |
+| `GET /agent/llm` | Shows whether an LLM is set up, its server and its model. Never the key |
+| `POST /agent/sessions` | Starts a session: `dataset_id`, `target_column`, optional `task_type`, `use_llm` (default `false`), `llm_server` and `llm_model` |
 | `GET /agent/sessions`, `GET /agent/sessions/{id}` | List sessions, or show every step, proposal and LLM request |
 | `POST /agent/sessions/{id}/decisions` | `{"decisions": [{"proposal_id": "...", "decision": "approve"}]}`, or `"reject"` |
 | `POST /agent/sessions/{id}/cancel` | Ends a session without training |
@@ -162,19 +189,34 @@ At the steps with pointed sides, the session is only stored. No thread waits for
 - **After a restart**, sessions continue where they were. Only a training that was queued or
   running fails, as described above, and its session ends. Start a new session to try again.
 - **Deleting a dataset** is always possible. A session that still needs it ends with an error.
+- **Kept duplicates:** if exact copies of rows stay in the data, the app adds to every
+  explanation that the score may look too good. Rows that differ only in a column that is not
+  used, such as an ID, are not noticed.
+
+On the web page, the address holds the ID of the open session, so a refresh comes back to it.
+Choices that you have not sent are kept in the browser's `localStorage`, as the IDs of the
+session and its proposals with "approve" or "reject", and removed when you send them or the
+session ends. The page checks a waiting session every 3 seconds, so it also shows what you did
+in another tab.
 
 ### Using an LLM
 
-Set these before you start the app, and send `"use_llm": true` with the session:
+Set these before you start the app, for example in `.env`. Then tick "Use an LLM" on the web
+page, or send `"use_llm": true` with the session:
 
 ```bash
-export LLM_BASE_URL="http://localhost:11434/v1"   # any OpenAI-compatible server
-export LLM_MODEL="name-of-the-model"
-export LLM_API_KEY="..."                          # only if the server needs one
+LLM_BASE_URL=http://localhost:11434/v1   # any OpenAI-compatible server
+LLM_MODEL=name-of-the-model
+LLM_API_KEY=                             # only if the server needs one
 ```
 
 - **Nothing leaves this computer without `use_llm: true`.** If it is missing, no LLM is set
   up, or the LLM fails, rules do the work and `method_reason` says why.
+- **You agree to one server and one model.** They are recorded when a session starts, and
+  compared before every request. If the scheme, host, port or model has changed, nothing more
+  is sent and rules take over. A change of only the path or the key does not count. Sessions
+  from before this was recorded use rules. With `llm_server` and `llm_model` you say what you
+  have seen: if that is no longer true, the answer is status 409 and no session starts.
 - **The LLM gets** column names, types, counts, percentages, and reasons and warnings written
   by this app. It never gets rows, cell values or the filename. `llm_requests` in a session
   shows exactly what was sent. If a CSV has no header, its first row becomes the names, so
@@ -327,6 +369,13 @@ blank, and a warning says how many cells and where the first one is.
 `remove-duplicates` and `apply-cleaning` keep the original text of every cell
 they were not asked to change, so `007` stays `007`. Cells with words such as
 `NA` are written as empty cells.
+
+On the web page, "Check and clean" shows what would change first. You then download a copy
+with "cleaned" in its name. Your file and saved datasets stay as they are.
+
+**Do not train with a file whose blanks were filled.** The filling uses all rows, so the test
+rows would influence the training rows, and the score would look too good. Training fills
+blanks by itself, and learns how from the training rows only.
 
 ## When a model is not saved
 

@@ -10,12 +10,19 @@ h1{margin:0;font-size:2.2rem}h3{margin:1.5rem 0 0;font-size:1rem}h2{margin:2.5re
 label{display:block;margin:1rem 0 .25rem;font-weight:600}
 input,select,button{font:inherit;color:inherit;max-width:100%}
 select,input[type=text]{width:22rem;padding:.4rem;background:var(--bg);border:1px solid var(--line)}
-button{margin-top:1rem;padding:.55rem 1.1rem;border:0;background:var(--act);color:var(--on);font-weight:600;cursor:pointer}
+button{margin-top:1rem;padding:.55rem 1.1rem;border:1px solid var(--act);background:var(--act);color:var(--on);font-weight:600;cursor:pointer}
 button:disabled{opacity:.45;cursor:default}:focus-visible{outline:3px solid var(--act);outline-offset:2px}
 .scroll{overflow-x:auto}table{border-collapse:collapse;margin-top:1rem}
 th,td{border:1px solid var(--line);padding:.35rem .8rem;text-align:left}
 td button{margin:0;padding:.2rem .6rem}p[role=status]{white-space:pre-line}.bad{color:var(--bad)}
+.outlined{background:none;color:var(--act)}.danger{border-color:var(--bad);color:var(--bad)}
 td label{display:flex;gap:.4rem;margin:0;font-weight:400;white-space:nowrap}
+h3,h4,p,a,legend,li,.choice{overflow-wrap:anywhere}h4{margin:1.25rem 0 .25rem}
+fieldset{min-width:0;margin:1rem 0 0;padding:.5rem 1rem 1rem;border:1px solid var(--line)}legend{padding:0 .4rem;font-weight:600}
+.choice{display:flex;gap:.5rem;align-items:baseline;margin:.5rem 0 0;font-weight:400}
+.note{padding:.5rem .8rem;border-left:4px solid var(--act)}.old{padding-left:.8rem;border-left:4px dashed var(--line)}
+summary{cursor:pointer;font-weight:600}li{margin:.25rem 0}#agentSteps{padding-left:1.5rem}#sent{padding:0;list-style:none}
+pre{max-height:20rem;overflow:auto;margin:.25rem 0 1rem;padding:.5rem;border:1px solid var(--line);font-size:.85rem;white-space:pre-wrap;overflow-wrap:anywhere}
 </style></head><body>
 <h1>DatasetOps</h1>
 <p>Train a model on a CSV file, then predict new rows.</p>
@@ -34,7 +41,58 @@ td label{display:flex;gap:.4rem;margin:0;font-weight:400;white-space:nowrap}
 <p id="trainMsg" role="status"></p><div class="scroll" id="scores"></div><div class="scroll" id="leaderboard"></div>
 <h3>Recent runs</h3><p id="runsMsg" role="status"></p><div class="scroll" id="runs"></div>
 
-<h2>2. Predict</h2>
+<h2>2. Check and clean</h2>
+<p id="cleanAbout">Choose a file or a saved dataset in section 1 first.</p>
+<p>Nothing here changes your file or a saved dataset. You get a cleaned copy to download.</p>
+<h3>Duplicate rows</h3>
+<div><button id="findDuplicates" disabled>Look for duplicate rows</button></div>
+<p id="duplicateMsg" role="status"></p>
+<div><button id="removeDuplicates" hidden>Make a copy without duplicates</button></div>
+<a id="duplicateFile" hidden></a>
+<h3>Blank cells</h3>
+<p class="note">Do not train with a file whose blanks were filled. The filling uses all rows, so the test rows would influence the training rows and the score would look too good. Training fills blanks by itself, and learns how from the training rows only.</p>
+<div><button id="findBlanks" disabled>Look for blank cells</button></div>
+<p id="blankMsg" role="status"></p><div class="scroll" id="blanks"></div>
+<div><button id="fillBlanks" hidden disabled>Make a copy with filled blanks</button></div>
+<a id="blankFile" hidden></a>
+
+<h2>3. AI agent</h2>
+<p>The agent looks at a saved dataset, suggests changes and waits for you. It changes and trains nothing before you decide.</p>
+<label for="agentDataset">Saved dataset</label><select id="agentDataset"><option value="">Select a saved dataset</option></select>
+<label for="agentTarget">Column to predict</label><select id="agentTarget" disabled><option value="">Select target column</option></select>
+<label for="agentKind">Kind of answer</label><select id="agentKind"><option value="">Detect automatically</option><option value="classification">A category</option><option value="regression">A number</option></select>
+<fieldset><legend>Who does the work</legend>
+<label class="choice"><input id="useLlm" type="checkbox" autocomplete="off" disabled aria-describedby="llmAbout llmSends llmHeader"> Use an LLM</label>
+<p id="llmAbout" role="status">Checking whether an LLM is set up…</p>
+<p id="llmSends">Without this, rules in this app do the work and nothing leaves this computer. With it, the app sends the column names and summaries of the columns: types, counts, percentages, and its own notes and warnings. It never sends rows, cell values or the file name.</p>
+<p id="llmHeader"><strong>Check your file first:</strong> if it has no header row, its first row of data would be sent as the column names.</p>
+</fieldset>
+<div><button id="startAgent" disabled>Start the agent</button></div>
+<p id="startMsg" role="status"></p>
+<p id="agentConnection" role="status"></p>
+<p id="storageMsg" hidden>This browser does not let the page store anything. If you refresh, choices that you have not sent are lost.</p>
+<div id="session">
+<h3 id="sessionTitle" tabindex="-1">No session is open</h3>
+<p id="sessionAge" class="note" hidden></p>
+<p id="sessionMsg" role="status"></p>
+<div id="sessionBody" hidden>
+<p id="sessionMethod"></p>
+<h4>Suggested changes</h4><div id="proposals"></div>
+<p id="decisionHint" role="status"></p>
+<p id="rejectNote">Rejecting everything still trains a model, with the original dataset and the recommended columns. To train nothing, cancel.</p>
+<div><button id="applyAgent" disabled>Apply and train</button> <button class="outlined" id="cancelAgent" disabled>Cancel without training</button></div>
+<p id="decisionMsg" role="status" tabindex="-1"></p>
+<details id="stepsDetails" open><summary>What the agent did</summary><ol id="agentSteps"></ol></details>
+<div id="agentResult" hidden><h4>Result</h4>
+<p id="explanation"></p><p id="explanationSource"></p>
+<p id="agentResultMsg" role="status"></p><div class="scroll" id="agentScores"></div><div class="scroll" id="agentLeaderboard"></div>
+<p><a id="usePrediction" href="#fresh" hidden>Predict with this model</a></p></div>
+<details id="sentDetails"><summary>What was sent to the LLM</summary><p id="sentAbout"></p><ol id="sent"></ol></details>
+</div></div>
+<h3>Agent sessions</h3><div class="scroll" id="sessions"></div>
+<div><button id="allSessions" hidden>Show all sessions</button></div>
+
+<h2>4. Predict</h2>
 <h3>Saved models</h3><p id="modelMsg" role="status"></p><div class="scroll" id="models"></div>
 <label for="fresh">New data (CSV)</label><input id="fresh" type="file" accept=".csv">
 <div><button id="predict">Predict</button></div>
@@ -43,7 +101,10 @@ td label{display:flex;gap:.4rem;margin:0;font-weight:400;white-space:nowrap}
 
 <script>
 const $ = id => document.getElementById(id);
-function say(id, text, bad) { $(id).textContent = text; $(id).className = bad ? "bad" : ""; }
+function say(id, text, bad) {
+  if ($(id).textContent !== text) $(id).textContent = text;  // otherwise it could be announced again
+  $(id).className = bad ? "bad" : "";
+}
 
 async function call(path, options) {
   const response = await fetch(path, options);
@@ -51,6 +112,7 @@ async function call(path, options) {
   if (!response.ok) {
     const error = new Error(typeof data.detail === "string" ? data.detail : "Request failed (" + response.status + ").");
     error.columns = data.columns;  // a plan without usable columns still describes them
+    error.status = response.status;
     throw error;
   }
   return data;
@@ -116,6 +178,7 @@ function selectionChanged(newColumns) {
   say("trainMsg", training ? "Waiting for the earlier training to end. Its result will not be shown." : "");
   $("reset").hidden = !hasTarget();
   $("retry").hidden = true;
+  if (newColumns) clearBlanks();
   if (hasTarget()) showPlan();
 }
 
@@ -216,7 +279,10 @@ async function openSource(newSource) {
   $("target").selectedIndex = 0;
   $("target").disabled = true;
   selectionChanged(true);
+  clearDuplicates();
   say("fileMsg", "");
+  $("findDuplicates").disabled = $("findBlanks").disabled = true;
+  $("cleanAbout").textContent = "Choose a file or a saved dataset in section 1 first.";
   if (!source) return;
   say("fileMsg", "Reading the file…");
   try {
@@ -226,6 +292,9 @@ async function openSource(newSource) {
     for (const { column_name: name } of info.columns) $("target").add(new Option(name, name));
     $("target").disabled = false;
     $("keep").hidden = Boolean(source.datasetId);
+    source.filename = info.filename;
+    $("cleanAbout").textContent = `Data: ${info.filename}, chosen in section 1.`;
+    $("findDuplicates").disabled = $("findBlanks").disabled = false;
     say("fileMsg", `${info.filename}: ${info.total_rows} rows, ${info.total_columns} columns, ${info.total_missing_values} blank cells, ${info.duplicate_rows} duplicate rows.`);
   } catch (error) { if (run === fileRun) say("fileMsg", error.message, true); }
 }
@@ -242,7 +311,7 @@ function button(text, label, action) {
 }
 
 function deleteButton(name, path, message, refresh, afterwards) {
-  return button("Delete", "Delete " + name, async b => {
+  const made = button("Delete", "Delete " + name, async b => {
     if (!confirm(`Delete ${name}? The file cannot be restored. The run history is kept.`)) return;
     b.disabled = true;
     try {
@@ -255,6 +324,8 @@ function deleteButton(name, path, message, refresh, afterwards) {
       say(message, error.message, true);
     }
   });
+  made.className = "outlined danger";
+  return made;
 }
 
 let datasetsRun = 0;  // an older list must not replace a newer one
@@ -263,6 +334,8 @@ async function showDatasets() {
   try {
     const { datasets } = await call("/datasets");
     if (run !== datasetsRun) return;
+    say("datasetMsg", $("datasetMsg").className ? "" : $("datasetMsg").textContent);  // an old error is over
+    offerToAgent(datasets);
     if (!datasets.length) return $("datasets").replaceChildren("No saved datasets yet.");
     table("datasets", ["File", "Rows", "Columns", "Size", "Saved", "", ""], datasets.map(d => {
       const use = button("Use", "Use " + d.filename, () => openSource({ datasetId: d.dataset_id }));
@@ -339,17 +412,18 @@ async function startRun(run, data, fields) {
 }
 
 // Every result names its file and target, so it cannot be mistaken for another one.
-function showResult(run) {
+const TRAINING = { message: "trainMsg", scores: "scores", leaderboard: "leaderboard" };
+function showResult(run, where = TRAINING) {
   const about = `${run.dataset_name}, target ${run.target_column}`;
   const unused = (run.excluded_columns ?? []).map(c => `Column not used: ${c.column_name}. ${c.reason}`);
-  if (run.status === "failed") say("trainMsg", `Training failed for ${about}.\n${run.error}`, true);
-  else say("trainMsg", [`Result for ${about}.`,
+  if (run.status === "failed") say(where.message, `Training failed for ${about}.\n${run.error}`, true);
+  else say(where.message, [`Result for ${about}.`,
     `${run.model_id ? "Saved model" : "Best model"}: ${words(run.best_model)}, predicting ${run.task_type === "classification" ? "a category" : "a number"}.`,
     "New data needs these columns: " + run.features_used.join(", ") + ".", ...unused, ...run.warnings].join("\n"));
   const guess = run.simple_guess_metrics;
-  if (run.metrics) table("scores", ["Score on unseen test rows", words(run.best_model), "Simple guess"],
+  if (run.metrics) table(where.scores, ["Score on held-out test rows", words(run.best_model), "Simple guess"],
     Object.entries(run.metrics).map(([name, value]) => [words(name), value, guess?.[name]]));
-  if (run.leaderboard) table("leaderboard", ["Model", "Average score in cross-validation", "Spread"],
+  if (run.leaderboard) table(where.leaderboard, ["Model", "Average score in cross-validation", "Spread"],
     run.leaderboard.map(row => [words(row.model), row.mean_score, row.score_spread]));
 }
 
@@ -368,8 +442,10 @@ let knownModels = "";
 async function refreshRuns() {
   const { runs } = await call("/runs", { signal: AbortSignal.timeout(10000) });
   if (!paintedRuns && !watched && !hasTarget()) {  // after a page refresh, follow the run that is still going
-    const going = runs.find(r => r.status === "running") ?? runs.findLast(isActive);
-    if (going) watch(going.run_id, { choose: true });
+    // The agent's runs are shown in its own section.
+    const agentRuns = runs.some(isActive) ? (await call("/agent/sessions", { signal: AbortSignal.timeout(10000) })).sessions.map(item => item.run_id) : [];
+    const going = runs.findLast(r => isActive(r) && !agentRuns.includes(r.run_id));
+    if (going && !watched && !hasTarget()) watch(going.run_id, { choose: true });
   }
   const recent = runs.filter((r, i) => i < 10 || isActive(r)), painted = JSON.stringify(recent);
   if (painted !== paintedRuns) {  // an unchanged table keeps the keyboard focus
@@ -397,6 +473,11 @@ async function refreshRuns() {
   return runs.some(isActive);
 }
 
+// The browser reports a missing connection as a TypeError, and a server error has its own text.
+const isLost = error => error instanceof TypeError || error.name === "TimeoutError";
+const describeProblem = error => isLost(error) ? "The server could not be reached." : error.message;
+const describeRetry = error => isLost(error) ? "Connection lost. Trying again…" : error.message + " Trying again…";
+
 // Only one loop runs. A call during a request makes it ask once more, because that
 // answer can be older than the new run.
 let polling = false, askAgain = false;
@@ -414,8 +495,7 @@ async function pollRuns() {
       if (!active) continue;
     } catch (error) {
       lost = true;
-      // The browser reports a missing connection as a TypeError, and a server error has its own text.
-      say("runsMsg", error instanceof TypeError || error.name === "TimeoutError" ? "Connection lost. Trying again…" : error.message + " Trying again…", true);
+      say("runsMsg", describeRetry(error), true);
     }
     askAgain = true;
     await new Promise(resolve => setTimeout(resolve, 1000));
@@ -445,6 +525,7 @@ async function showModels() {
   try {
     const { models } = await call("/models");
     if (run !== modelsRun) return;
+    say("modelMsg", $("modelMsg").className ? "" : $("modelMsg").textContent);
     if (!models.length) return $("models").replaceChildren("No saved models yet.");
     table("models", ["Use", "Target", "Model", "Score", "Saved", "Size", ""], models.map(m => {
       const target = m.details_known ? m.target_column : `Older model ${m.model_id.slice(0, 8)}, details unknown`;
@@ -465,6 +546,7 @@ async function showModels() {
 }
 
 function modelDeleted(id) {
+  if (id === opened?.run?.model_id) pollAgent();  // its link must go
   if (id !== chosenModel) return;
   chosenModel = "";
   predictionChanged();
@@ -491,7 +573,548 @@ $("predict").onclick = async () => {
   if (run === predictRun) $("predict").disabled = false;
 };
 
+// Cleaning makes a copy to download. The file and the saved dataset stay as they are.
+let duplicatesRun = 0, blanksRun = 0;  // late answers must not appear under newer data
+function clearFile(id) {
+  URL.revokeObjectURL($(id).href);
+  $(id).removeAttribute("href");
+  $(id).hidden = true;
+}
+
+function clearDuplicates() {
+  duplicatesRun++;
+  say("duplicateMsg", "");
+  $("removeDuplicates").hidden = true;
+  clearFile("duplicateFile");
+}
+
+function clearBlanks() {
+  blanksRun++;
+  say("blankMsg", "");
+  $("blanks").replaceChildren();
+  $("fillBlanks").hidden = true;
+  clearFile("blankFile");
+}
+
+// The name says what was done, so the copy is not mistaken for the original.
+function offerFile(id, contents, filename, change) {
+  clearFile(id);
+  const link = $(id);
+  link.download = `${filename.replace(/\.csv$/i, "")} (cleaned, ${change}).csv`;
+  link.textContent = "Download " + link.download;
+  link.href = URL.createObjectURL(new Blob([contents], { type: "text/csv" }));
+  link.hidden = false;
+}
+
+$("findDuplicates").onclick = async () => {
+  clearDuplicates();
+  const run = duplicatesRun;
+  say("duplicateMsg", "Looking for duplicate rows…");
+  try {
+    const found = await send("find-duplicates", source);
+    if (run !== duplicatesRun) return;
+    const numbers = found.duplicate_row_numbers, more = numbers.length - 50;
+    say("duplicateMsg", !numbers.length ? `None of the ${found.total_rows} rows is an exact copy of an earlier row.`
+      : `${numbers.length} of ${found.total_rows} rows are exact copies of an earlier row. NA and empty cells count as the same.\n`
+        + `Data rows, counted without the header: ${numbers.slice(0, 50).join(", ")}${more > 0 ? ` and ${more} more` : ""}.`);
+    $("removeDuplicates").hidden = !numbers.length;
+  } catch (error) { if (run === duplicatesRun) say("duplicateMsg", describeProblem(error), true); }
+};
+
+$("removeDuplicates").onclick = async () => {
+  const run = duplicatesRun, { filename } = source;
+  $("removeDuplicates").disabled = true;
+  try {
+    const result = await send("remove-duplicates", source, { approved: "true" });
+    if (run === duplicatesRun) {
+      say("duplicateMsg", `The copy is ready. ${result.removed_count} duplicate rows were left out.`);
+      offerFile("duplicateFile", result.cleaned_csv, filename, "without duplicates");
+    }
+  } catch (error) { if (run === duplicatesRun) say("duplicateMsg", describeProblem(error), true); }
+  $("removeDuplicates").disabled = false;
+};
+
+const HOW_TO_FILL = { median: "With the median", mode: "With the most common value" };
+$("findBlanks").onclick = async () => {
+  clearBlanks();
+  // The target must be known, because its blanks are never filled.
+  if (!hasTarget()) return say("blankMsg", "Select the column to predict in section 1 first. Its blanks are never filled.", true);
+  const run = blanksRun;
+  say("blankMsg", "Looking for blank cells…");
+  try {
+    const found = (await send("recommend-cleaning", source, { target_column: $("target").value })).cleaning_recommendations;
+    if (run !== blanksRun) return;
+    const rows = found.recommendations, canFill = rows.some(r => r.recommended_action === "impute");
+    say("blankMsg", !rows.length ? "There are no blank cells." : `${rows.length} of ${found.total_columns} columns have blank cells.`
+      + (canFill ? " Tick the columns to fill." : " None of them can be filled safely."));
+    if (rows.length) table("blanks", ["Fill", "Column", "Blanks", "How", "Why"], rows.map(r => {
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.disabled = r.recommended_action !== "impute";
+      box.value = r.column_name;
+      box.setAttribute("aria-label", "Fill " + r.column_name);
+      box.onchange = () => {
+        $("fillBlanks").disabled = !$("blanks").querySelector(":checked");
+        clearFile("blankFile");  // it was made for other choices
+      };
+      return [box, r.column_name, `${r.missing_count} (${r.missing_percentage}%)`, HOW_TO_FILL[r.recommended_strategy] ?? "Not filled", r.reason];
+    }));
+    $("fillBlanks").hidden = !canFill;
+    $("fillBlanks").disabled = true;
+  } catch (error) { if (run === blanksRun) say("blankMsg", describeProblem(error), true); }
+};
+
+$("fillBlanks").onclick = async () => {
+  const run = blanksRun, { filename } = source;
+  const ticked = () => [...$("blanks").querySelectorAll(":checked")].map(box => box.value);
+  const chosen = ticked();
+  $("fillBlanks").disabled = true;
+  try {
+    const result = await send("apply-cleaning", source, { target_column: $("target").value, approved_columns: chosen });
+    if (run === blanksRun && chosen.join("\n") === ticked().join("\n")) {
+      say("blankMsg", ["The copy is ready. Do not use it for training.",
+        ...result.changes.map(c => `${c.column_name}: ${c.cells_filled} cells filled, ${HOW_TO_FILL[c.strategy].toLowerCase()}.`)].join("\n"));
+      offerFile("blankFile", result.cleaned_csv, filename, "blanks filled, not for training");
+    }
+  } catch (error) { if (run === blanksRun) say("blankMsg", describeProblem(error), true); }
+  $("fillBlanks").disabled = !ticked().length;
+};
+
+// The agent. Starting it needs a saved dataset, because it works in the background.
+let agentDatasetRun = 0;  // late columns must not appear under a newer dataset
+function offerToAgent(datasets) {
+  const list = $("agentDataset"), before = list.value;
+  list.length = 1;
+  list.options[0].text = datasets.length ? "Select a saved dataset" : "No saved datasets yet. Save one in section 1.";
+  for (const d of datasets) {
+    const option = new Option(`${d.filename}, ${d.row_count} rows, saved ${when(d.created_at)}`, d.dataset_id);
+    option.disabled = d.file_missing;
+    list.add(option);
+  }
+  list.value = datasets.some(d => d.dataset_id === before && !d.file_missing) ? before : "";
+  if (list.value !== before) showAgentColumns();
+}
+
+async function showAgentColumns() {
+  const run = ++agentDatasetRun, id = $("agentDataset").value;
+  $("agentTarget").length = 1;
+  $("agentTarget").disabled = true;
+  say("startMsg", "");
+  updateStart();
+  if (!id) return;
+  try {
+    const { columns } = (await call("/datasets/" + id)).dataset;
+    if (run !== agentDatasetRun) return;
+    for (const { column_name: name } of columns) $("agentTarget").add(new Option(name, name));
+    $("agentTarget").disabled = false;
+  } catch (error) { if (run === agentDatasetRun) say("startMsg", describeProblem(error), true); }
+}
+$("agentDataset").onchange = showAgentColumns;
+$("agentTarget").onchange = updateStart;
+
+let starting = false;
+function updateStart() { $("startAgent").disabled = starting || $("agentTarget").selectedIndex < 1; }
+
+// The user agrees to the server and model on screen, and to no other one.
+let shownLlm = null, llmIsKnown = false;
+async function showLlm() {
+  const llm = await call("/agent/llm", { signal: AbortSignal.timeout(10000) });
+  if (!llm.available || llm.server !== shownLlm?.server || llm.model !== shownLlm?.model) $("useLlm").checked = false;
+  shownLlm = llm.available ? llm : null;
+  llmIsKnown = true;
+  $("useLlm").disabled = !shownLlm;
+  say("llmAbout", shownLlm ? `Server: ${llm.server}. Model: ${llm.model}.` : `Not available. ${llm.reason}`);
+}
+
+$("startAgent").onclick = async () => {
+  if (starting || $("startAgent").disabled) return;
+  const useLlm = $("useLlm").checked && shownLlm !== null;
+  const body = { dataset_id: $("agentDataset").value, target_column: $("agentTarget").value, use_llm: useLlm };
+  if ($("agentKind").value) body.task_type = $("agentKind").value;
+  if (useLlm) Object.assign(body, { llm_server: shownLlm.server, llm_model: shownLlm.model });
+  starting = true;
+  updateStart();
+  say("startMsg", "Starting the agent…");
+  try {
+    const { session_id: id } = await call("/agent/sessions", sendJson(body));
+    say("startMsg", "");
+    $("useLlm").checked = false;  // every session needs its own consent
+    openSession(id);
+  } catch (error) {
+    say("startMsg", describeProblem(error), true);
+    if (error.status === 409) {  // the server or model is no longer the one on screen
+      $("useLlm").checked = false;
+      llmIsKnown = false;
+      pollAgent();
+    }
+  }
+  starting = false;
+  updateStart();
+};
+
+function sendJson(body) {
+  return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(60000) };
+}
+
+// Only the choices of a session that still waits are stored: the IDs of its proposals, and
+// "approve" or "reject". The server knows everything else.
+const STORED = "datasetops.session.";
+function useStorage(action) {
+  try { return action(localStorage); } catch { $("storageMsg").hidden = false; }  // blocked or full
+}
+function loadChoices(id) {
+  const text = useStorage(storage => storage.getItem(STORED + id));
+  try { return new Map(Object.entries(JSON.parse(text) ?? {}).filter(([, choice]) => Object.hasOwn(ANSWERS, choice))); } catch { return new Map(); }
+}
+function keepChoices({ id, choices }) { useStorage(storage => storage.setItem(STORED + id, JSON.stringify(Object.fromEntries(choices)))); }
+function forgetOldChoices(sessions) {
+  const waiting = new Set(sessions.filter(s => s.status === "waiting_for_approval").map(s => STORED + s.session_id));
+  useStorage(storage => Object.keys(storage).filter(key => key.startsWith(STORED) && !waiting.has(key)).forEach(key => storage.removeItem(key)));
+}
+
+const ANSWERS = { approve: "Approve", reject: "Reject" };
+const ENDED = ["succeeded", "failed", "cancelled"];
+const CAN_CANCEL = ["investigating", "waiting_for_approval", "applying", "waiting_for_queue"];
+const SESSION_STATUS = {
+  investigating: "The agent is looking at the data.", waiting_for_approval: "Waiting for your decisions.",
+  applying: "Applying your decisions.", waiting_for_queue: "Waiting for a place in the training queue.",
+  training: "Training.", explaining: "Writing the explanation.", succeeded: "Finished. A model was trained.",
+  failed: "Failed.", cancelled: "Cancelled. No model was trained.",
+};
+const hasEnded = session => ENDED.includes(session.status);
+
+// The session on screen, or null. "stale" means that its real state must be loaded before
+// any button works, and "wasActive" that this page has seen it before it ended.
+let opened = null;
+let acting = false;  // whether decisions or a cancellation were sent and not answered yet
+let agentVersion = 0;  // an answer from before an action must not be shown after it
+
+function openSession(id, moveFocus = true) {
+  opened = { id, view: null, run: null, choices: loadChoices(id), boxes: new Map(), stale: true, wasActive: false };
+  agentVersion++;
+  history.replaceState(null, "", "#session=" + id);  // so that a refresh comes back here
+  for (const name of ["agentSteps", "proposals", "sent", "agentScores", "agentLeaderboard"]) $(name).replaceChildren();
+  for (const name of ["decisionMsg", "decisionHint", "agentResultMsg"]) say(name, "");
+  $("sessionBody").hidden = $("agentResult").hidden = $("sessionAge").hidden = true;
+  $("session").className = "";
+  $("sentDetails").open = false;
+  $("sessionTitle").textContent = "Session";
+  say("sessionMsg", "Loading the session…");
+  updateSessionButtons();
+  if (moveFocus) $("sessionTitle").focus();
+  pollAgent();
+}
+
+function closeSession(message) {
+  opened = null;
+  history.replaceState(null, "", location.pathname);
+  $("sessionBody").hidden = $("sessionAge").hidden = true;
+  $("session").className = "";
+  $("sessionTitle").textContent = "No session is open";
+  say("sessionMsg", message, true);
+}
+
+function openFromAddress() {
+  const id = /^#session=([0-9a-f]{32})$/.exec(location.hash)?.[1];
+  if (id && id !== opened?.id) openSession(id, false);
+}
+window.addEventListener("hashchange", openFromAddress);
+
+// Keep what has not changed, so that the keyboard focus and opened details stay.
+function updateList(where, items, describe) {
+  const list = $(where);
+  items.forEach((item, i) => {
+    const text = JSON.stringify(item), old = list.children[i];
+    if (old?.painted === text) return;
+    const row = document.createElement("li");
+    row.painted = text;
+    row.append(...describe(item, i));
+    old ? old.replaceWith(row) : list.append(row);
+  });
+  while (list.children.length > items.length) list.lastChild.remove();
+}
+
+function element(tag, ...contents) {
+  const made = document.createElement(tag);
+  made.append(...contents);
+  return made;
+}
+
+function textBox(label, text) {
+  const box = element("pre", text);
+  box.tabIndex = 0;  // so that the keyboard can scroll it
+  box.setAttribute("role", "region");
+  box.setAttribute("aria-label", label);
+  return box;
+}
+
+const STEPS = {
+  created: () => "Session started.",
+  investigation_started: () => "The investigation started.",
+  switched_to_rules: d => "Changed from the LLM to rules. " + d.reason,
+  llm_proposed: d => `The LLM suggested ${d.actions.length} changes. The app checked each one.`,
+  proposed: d => !d.proposals ? "No changes suggested." : `${d.proposals} suggested changes are ready for your decision.`,
+  decided: d => `You approved ${d.approved} and rejected ${d.rejected}.`,
+  applied: d => d.removed_rows ? `Made a new dataset without ${d.removed_rows} duplicate rows. The original is unchanged.` : "No rows were removed, so the original dataset is used.",
+  queue_was_full: () => "The training queue was full.",
+  training_queued: () => "Training was added to the queue.",
+  training_ended: () => "Training ended.",
+  explained: d => `The explanation was written by ${d.source === "llm" ? "the LLM" : "rules"}.` + (d.reason ? " " + d.reason : ""),
+  cancelled: () => "Cancelled.",
+  failed: () => "Failed.",
+};
+
+function describeStep(step) {
+  const time = new Date(step.created_at).toLocaleTimeString() + " ";
+  if (step.kind !== "tool_call") return [time + (STEPS[step.name]?.(step.details ?? {}) ?? words(step.name)) + (step.error ? " " + step.error : "")];
+  const { arguments: input, chosen_by: by } = step.details, hasInput = input && Object.keys(input).length;
+  const state = !step.finished_at ? "Running…" : step.error ? "Refused: " + step.error : "Done.";
+  const parts = [`${time}Tool ${words(step.name)}${hasInput ? " with " + JSON.stringify(input) : ""}, chosen by ${by === "llm" ? "the LLM" : "rules"}. ${state}`];
+  if (step.result) parts.push(element("details", element("summary", "What it found"), textBox("Result of " + words(step.name), JSON.stringify(step.result, null, 2))));
+  return parts;
+}
+
+function describeAction(proposal) {
+  if (proposal.action === "remove_duplicates") return `Remove ${proposal.rows_to_remove} duplicate rows`;
+  return (proposal.action === "include_column" ? "Use this column: " : "Train without this column: ") + proposal.column;
+}
+
+function describeFact(value) {
+  if (value === null || value === "") return "–";
+  return typeof value === "boolean" ? (value ? "Yes" : "No") : typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
+function addProposal(mine, proposal, number) {
+  const id = proposal.proposal_id, box = element("fieldset", element("legend", `${number}. ${describeAction(proposal)}`)), radios = [];
+  const facts = element("table"), result = element("p");
+  for (const [name, value] of Object.entries(proposal.evidence)) {
+    const row = facts.insertRow();
+    row.append(element("th", words(name)), element("td", describeFact(value)));
+  }
+  const scroll = element("div", facts);
+  scroll.className = "scroll";
+  box.append(element("p", proposal.reason),
+    element("p", proposal.reason_source === "llm" ? "This reason was written by the LLM. Compare it with the evidence." : "This reason was written by rules in this app."),
+    element("details", element("summary", "Evidence"), scroll));
+  for (const [choice, text] of Object.entries(ANSWERS)) {
+    const radio = element("input"), label = element("label", radio, text);
+    radio.type = "radio";
+    radio.name = "decision-" + id;
+    radio.value = choice;
+    label.className = "choice";
+    radio.onchange = () => {
+      mine.choices.set(id, choice);
+      keepChoices(mine);
+      say("decisionMsg", "");
+      updateSessionButtons();
+    };
+    radios.push(radio);
+    box.append(label);
+  }
+  box.append(result);
+  mine.boxes.set(id, { radios, result });
+  $("proposals").append(box);
+}
+
+// While a session waits, the radio buttons show the user's choices. Later they show what
+// was really decided, and a choice that was not used is named in words.
+function paintProposals(mine) {
+  const { proposals, status, decided_at: decided } = mine.view, waits = status === "waiting_for_approval";
+  if (!mine.boxes.size) proposals.forEach((proposal, i) => addProposal(mine, proposal, i + 1));
+  for (const proposal of proposals) {
+    const { radios, result } = mine.boxes.get(proposal.proposal_id), wanted = mine.choices.get(proposal.proposal_id);
+    for (const radio of radios) radio.checked = radio.value === (waits ? wanted : proposal.decision);
+    result.textContent = waits ? "" : (proposal.decision === "approve" ? "Approved." : proposal.decision === "reject" ? "Rejected." : "Not decided.")
+      + (wanted && wanted !== proposal.decision ? ` You had chosen "${ANSWERS[wanted]}" here, but that was not used.` : "");
+    result.hidden = waits;
+  }
+  if (!proposals.length && status !== "investigating") $("proposals").textContent = decided || waits ? "The agent found nothing to change." : "There were none.";
+}
+
+function updateSessionButtons() {
+  const view = opened?.view, blocked = !view || opened.stale || acting;
+  const waits = view?.status === "waiting_for_approval";
+  const open = waits ? view.proposals.filter(p => !opened.choices.has(p.proposal_id)).length : 0;
+  $("applyAgent").disabled = blocked || !waits || open > 0;
+  $("cancelAgent").disabled = blocked || !CAN_CANCEL.includes(view.status);
+  for (const { radios } of opened?.boxes.values() ?? []) for (const radio of radios) radio.disabled = blocked || !waits;
+  const nothingSuggested = view?.steps.some(s => s.kind === "step" && s.name === "proposed" && !s.details.proposals);
+  $("applyAgent").textContent = nothingSuggested ? "Train" : "Apply and train";
+  $("rejectNote").hidden = !waits || nothingSuggested;
+  say("decisionHint", !waits ? "" : !view.proposals.length ? "There is nothing to decide. You can train the dataset as it is."
+    : open ? `${view.proposals.length - open} of ${view.proposals.length} decided. Decide about all of them to continue.` : "All decided. Nothing happens until you apply.");
+}
+
+function describeMethod(view) {
+  if (view.method === "llm") return `An LLM is used, because you agreed to it: ${view.llm_model} at ${view.llm_server ?? "an unknown server"}.`;
+  return `Rules are used. ${view.method_reason}`;
+}
+
+const AGENT_RESULT = { message: "agentResultMsg", scores: "agentScores", leaderboard: "agentLeaderboard" };
+function paintSession(mine, sessions) {
+  const { view, run } = mine, before = document.activeElement, hadFocus = $("session").contains(before);
+  if (!hasEnded(view)) mine.wasActive = true;
+  const isNewest = sessions[0].session_id === view.session_id, isOld = !isNewest || (hasEnded(view) && !mine.wasActive);
+  $("session").className = isOld ? "old" : "";
+  $("sessionTitle").textContent = `${isOld ? "Earlier session" : "Current session"}: ${view.target_column} in ${view.dataset_name}, started ${when(view.created_at)}`;
+  $("sessionAge").hidden = !isOld;
+  $("sessionAge").textContent = hasEnded(view) ? `This is the record of an earlier session. It ended ${when(view.finished_at)}.`
+    : "A newer session was started after this one. This one has not ended yet.";
+  const error = view.status === "failed" && view.error ? " " + view.error : "";
+  say("sessionMsg", view.status === "training" && run ? `Training. ${statusText(run)}.` : SESSION_STATUS[view.status] + error, view.status === "failed");
+  $("sessionMethod").textContent = describeMethod(view);
+  updateList("agentSteps", view.steps, describeStep);
+  // Only a change opens or closes the list, so that the user can do so in between.
+  const works = !hasEnded(view) && view.status !== "waiting_for_approval";
+  if (works !== mine.works) {
+    if (!works && $("agentSteps").contains(document.activeElement)) $("stepsDetails").firstChild.focus();
+    $("stepsDetails").open = mine.works = works;
+  }
+  paintProposals(mine);
+  updateSessionButtons();
+
+  $("agentResult").hidden = !view.explanation;
+  if (view.explanation) {
+    $("explanation").textContent = view.explanation;
+    $("explanationSource").textContent = view.explanation_source === "llm"
+      ? "The LLM wrote these sentences. The app filled in every number, and adds the sentence about duplicate rows if there is one." : "Rules in this app wrote this explanation.";
+  }
+  if (hasEnded(view) && run && !mine.resultShown) {
+    mine.resultShown = true;
+    showResult(run, AGENT_RESULT);
+  }
+  $("usePrediction").hidden = !run?.model_id || run.model_deleted;
+  $("sentAbout").textContent = view.llm_requests.length ? "These are the exact texts, in order." : "Nothing was sent to an LLM in this session.";
+  updateList("sent", view.llm_requests, (r, i) => [
+    element("h4", `Request ${i + 1}: ${r.purpose}`), element("p", `To ${r.sent_to}, model ${r.model}. Status: ${r.status}${r.duration_ms === null ? "" : `, ${r.duration_ms} ms`}. ${r.error ?? ""}`),
+    "Sent:", textBox(`Sent in request ${i + 1}`, r.sent), "Answer:", textBox(`Answer to request ${i + 1}`, r.received ?? "No answer was stored.")]);
+  $("sessionBody").hidden = false;
+  // A control that was switched off loses the focus, and the keyboard would start again at the top.
+  if (hadFocus && (before.disabled || !before.isConnected || before.closest("[hidden]"))) $("sessionTitle").focus();
+}
+
+let paintedSessions = "", showsAll = false;
+function paintSessions(sessions) {
+  const shown = sessions.filter((s, i) => showsAll || i < 10 || !hasEnded(s));
+  const painted = JSON.stringify([shown, opened?.id]);
+  $("allSessions").hidden = shown.length === sessions.length;
+  if (painted === paintedSessions) return;
+  paintedSessions = painted;
+  if (!sessions.length) return $("sessions").replaceChildren("No sessions yet.");
+  const focused = $("sessions").contains(document.activeElement) ? document.activeElement.value : null;
+  table("sessions", ["Started", "File", "Target", "Status", ""], shown.map(s => {
+    const open = s.session_id === opened?.id ? "Shown" : button("Open", `Open the session for ${s.target_column} in ${s.dataset_name}, started ${when(s.created_at)}`, () => openSession(s.session_id));
+    if (open !== "Shown") Object.assign(open, { value: s.session_id, className: "outlined" });
+    return [when(s.created_at), s.dataset_name, s.target_column, SESSION_STATUS[s.status], open];
+  }));
+  if (focused) $("sessions").querySelector(`button[value="${focused}"]`)?.focus();
+}
+$("allSessions").onclick = () => { showsAll = true; pollAgent(); };
+
+async function act(path, body, done) {
+  const mine = opened;
+  if (acting || !mine?.view || mine.stale) return;
+  acting = true;
+  agentVersion++;
+  updateSessionButtons();
+  say("decisionMsg", "Sending…");
+  let message = done, failed = false;
+  try {
+    await call(`/agent/sessions/${mine.id}/${path}`, sendJson(body));
+    useStorage(storage => storage.removeItem(STORED + mine.id));
+  }
+  catch (error) {
+    failed = true;
+    message = describeProblem(error) + (mine.choices.size ? " Your choices are kept." : "");
+  }
+  acting = false;
+  agentVersion++;
+  mine.stale = true;  // whatever happened, the server knows the real state
+  pollAgent();
+  if (mine !== opened) return updateSessionButtons();
+  say("decisionMsg", message, failed);
+  if (document.activeElement === document.body || document.activeElement.disabled) $("decisionMsg").focus();
+}
+$("applyAgent").onclick = () => act("decisions",
+  { decisions: opened.view.proposals.map(p => ({ proposal_id: p.proposal_id, decision: opened.choices.get(p.proposal_id) })) }, "Your decisions were saved.");
+$("cancelAgent").onclick = () => act("cancel", {}, "The session was cancelled.");
+
+$("usePrediction").onclick = async event => {
+  event.preventDefault();
+  if (watched) watched.choose = false;
+  chooseModel(opened.run.model_id);
+  say("modelMsg", `Selected: the model for ${opened.run.target_column}. Now choose a file with new data.`);
+  $("fresh").focus();
+  await showModels();
+};
+
+// Load what the server knows. Returns how long to wait before the next look, or 0.
+async function refreshAgent() {
+  const mine = opened, version = agentVersion, look = path => call(path, { signal: AbortSignal.timeout(10000) });
+  if (!llmIsKnown) await showLlm();
+  const { sessions } = await look("/agent/sessions");
+  let view = null, run = null;
+  if (mine) {
+    try { view = (await look("/agent/sessions/" + mine.id)).session; }
+    catch (error) {
+      if (error.status !== 404) throw error;
+      if (mine === opened) closeSession(error.message);
+      return 1;
+    }
+    if (view.run_id) run = (await look("/runs/" + view.run_id)).run;
+  }
+  if (mine !== opened || version !== agentVersion) return 1;  // ask again at once
+  forgetOldChoices(sessions);
+  if (mine) {
+    const old = mine.view;
+    Object.assign(mine, { view, run, stale: false });
+    if (!sessions.some(s => s.session_id === mine.id)) return 1;
+    paintSession(mine, sessions);
+    if (view.run_id && !old?.run_id) pollRuns();
+    if (view.training_dataset_id !== view.dataset_id && view.training_dataset_id !== old?.training_dataset_id) showDatasets();
+  }
+  paintSessions(sessions);
+  if (mine && !hasEnded(view) && view.status !== "waiting_for_approval") return 1000;
+  return sessions.some(s => !hasEnded(s)) ? 3000 : 0;
+}
+
+// Like the loop for runs, but an action ends the pause early.
+let agentPolls = false, lookAgain = false, endPause = () => {};
+async function pollAgent() {
+  lookAgain = true;
+  endPause();
+  if (agentPolls) return;
+  agentPolls = true;
+  let lost = false;
+  while (lookAgain) {
+    lookAgain = false;
+    let pause = 1000;
+    try {
+      pause = await refreshAgent();
+      if (lost) {  // the server may have restarted with other settings
+        say("agentConnection", "Connected again.");
+        showDatasets();
+        showModels();
+      }
+      lost = false;
+    } catch (error) {
+      lost = true;
+      llmIsKnown = false;
+      say("agentConnection", describeRetry(error), true);
+    }
+    if (!pause || lookAgain) continue;
+    lookAgain = true;
+    await new Promise(resolve => { endPause = resolve; setTimeout(resolve, pause); });
+  }
+  agentPolls = false;
+}
+// Nothing is asked while all sessions have ended. Another tab may have started one meanwhile.
+window.addEventListener("focus", pollAgent);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) pollAgent(); });
+
 showDatasets();
 showModels();
 pollRuns();
+openFromAddress();
+pollAgent();
 </script></body></html>

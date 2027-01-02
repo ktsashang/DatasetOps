@@ -6,6 +6,7 @@ scikit-learn cannot be interrupted, and a daemon thread does not keep the app al
 
 import logging
 import time
+from collections.abc import Callable
 from threading import Event, Lock, Thread
 from typing import Any
 
@@ -47,9 +48,14 @@ class TrainingStopped(Exception):
 
 
 class TrainingWorker:
-    """One thread that trains. Create a new worker for every start of the app."""
+    """One thread that trains. Create a new worker for every start of the app.
 
-    def __init__(self) -> None:
+    ``on_change`` is called in this thread when a run has started or ended, so others
+    do not have to ask again and again. It must return at once.
+    """
+
+    def __init__(self, on_change: Callable[[], None] = lambda: None) -> None:
+        self._on_change = on_change
         self._thread = Thread(target=self._work, name="training worker", daemon=True)
         self._wake = Event()
         self._stopping = Event()
@@ -112,6 +118,7 @@ class TrainingWorker:
                     logger.error("The worker will try again: %s", describe_error(error))
                 self.has_lost_run = True
                 continue
+            self._on_change()
             if not found_run and not self.has_lost_run:
                 self._wake.wait()
                 self._wake.clear()
@@ -125,6 +132,7 @@ class TrainingWorker:
         run = start_next_run()
         if run is None:
             return False
+        self._on_change()
         try:
             self._train(run)
         except (TrainingStopped, RunEndedError):

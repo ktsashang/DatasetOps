@@ -14,7 +14,10 @@ from main import app
 from services import database, dataset_store, predictor
 from services.database import Dataset, TrainingRun, read_session, utc_now, write_session
 
-TABLES = {"datasets", "training_runs", "models", "alembic_version"}
+TABLES = {
+    "datasets", "training_runs", "models", "alembic_version", "dataset_parents",
+    "agent_sessions", "agent_steps", "agent_proposals", "agent_llm_requests",
+}
 
 
 @pytest.fixture

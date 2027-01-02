@@ -12,12 +12,12 @@ In use:
 - Data processing: Pandas, NumPy
 - Machine learning: Scikit-learn
 - Database: SQLite by default, PostgreSQL through DATABASE_URL, with SQLAlchemy and Alembic
+- Agent orchestration: LangGraph, with an optional OpenAI-compatible LLM
 - Frontend: one HTML page with plain JavaScript
 - Tests: pytest, run by GitHub Actions
 
 Planned, but not in the project yet:
 
-- Agent orchestration: LangGraph
 - Frontend: React and TypeScript
 - Experiment tracking: MLflow
 - Deployment: Docker
@@ -52,19 +52,26 @@ The developer is learning software engineering and aiml engineering. Explain imp
 ## Current backend structure
 
 - backend/main.py: FastAPI application and thin endpoints. Slow work runs in a thread.
+- backend/agent_routes.py: thin endpoints of the agent
 - backend/services/: data and machine learning logic
   - Reading files: csv_service.py (upload checks, delimiter, blanks)
   - Types and names: data_type_utils.py, identifier_utils.py, date_features.py (date
     formats, and the DateParts step that saved models import by its path)
   - Describing data: dataset_summary.py, column_profiler.py, validation.py,
     quality_analyzer.py, advanced_quality_analyzer.py, target_analyzer.py
-  - Cleaning: cleaning_recommender.py, cleaning_executor.py, duplicate_handler.py
+  - Cleaning: cleaning_recommender.py, cleaning_executor.py, duplicate_handler.py,
+    duplicate_remover.py (cuts rows out of the original bytes)
   - Training: model_trainer.py (select_features decides which columns are used, and
     _build_pipeline holds every fitted step), model_comparer.py, training_planner.py
   - Saved data: database.py (tables, sessions, migrations), dataset_store.py,
     model_store.py, run_store.py (records every run and its status)
   - Background training: training_worker.py (one thread that trains queued runs),
     storage_lock.py (only one copy of the app per folder)
+  - Agent: agent_sessions.py (what users can do), agent_graph.py (the LangGraph workflow),
+    agent_worker.py (one thread that runs it), agent_store.py (tables and status changes),
+    agent_tools.py (read-only tools), agent_actions.py (proposals and their rules),
+    agent_llm.py (prompts and limits), agent_explainer.py (checks the LLM's text and fills in
+    numbers), llm_client.py (the only code that talks to an LLM), checkpoints.py
   - Errors: errors.py (UserInputError has a message that is safe to store)
   - Prediction: input_schema.py (how training read each column), predictor.py (saves
     models and predicts)

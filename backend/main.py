@@ -9,7 +9,11 @@ from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from agent_routes import router as agent_router
 from services import database, predictor, training_worker
+from services.agent_sessions import TooManySessionsError
+from services.agent_store import SessionConflictError, SessionNotFoundError
+from services.agent_worker import AgentWorker
 from services.csv_service import (
     CSVFileTooLargeError,
     CSVServiceError,
@@ -68,11 +72,19 @@ TaskType = Literal["classification", "regression"]
 ColumnNames = Annotated[list[str] | None, Form()]
 
 logger = logging.getLogger(__name__)
+# How long a stop waits for the agent, after the training worker has stopped.
+AGENT_STOP_SECONDS = 0.5
+
+
+def create_workers(app: FastAPI) -> None:
+    """Connect the two workers: each one wakes the other after a change."""
+    app.state.agent_worker = AgentWorker(on_queued=lambda: app.state.worker.wake())
+    app.state.worker = training_worker.TrainingWorker(on_change=app.state.agent_worker.wake)
 
 
 @asynccontextmanager
 async def prepare_storage(app: FastAPI) -> AsyncIterator[None]:
-    """Prepare the database and start the worker. An error stops the app.
+    """Prepare the database and start the workers. An error stops the app.
 
     The lock comes first, because the server only notices that its port is taken after
     this. A second copy must not repair what the first one is still working on.
@@ -82,12 +94,16 @@ async def prepare_storage(app: FastAPI) -> AsyncIterator[None]:
     try:
         await run_in_threadpool(database.run_migrations)
         await run_in_threadpool(training_worker.clean_up)
-        app.state.worker = training_worker.TrainingWorker()
+        create_workers(app)
         app.state.worker.start()
+        app.state.agent_worker.start()
         try:
             yield
         finally:
+            app.state.agent_worker.request_stop()
             worker_ended = await run_in_threadpool(app.state.worker.stop)
+            agent_ended = await run_in_threadpool(app.state.agent_worker.join, AGENT_STOP_SECONDS)
+            worker_ended = worker_ended and agent_ended
             await run_in_threadpool(database.close_engine)
     finally:
         # A thread that is still training keeps the lock until the process ends.
@@ -101,8 +117,9 @@ app = FastAPI(
     version="0.2.0",
     lifespan=prepare_storage,
 )
-# Replaced by a new worker at every start.
-app.state.worker = training_worker.TrainingWorker()
+# Replaced by new workers at every start.
+create_workers(app)
+app.include_router(agent_router)
 
 
 @app.middleware("http")
@@ -121,15 +138,23 @@ async def hide_unexpected_errors(request: Request, call_next: Callable) -> Respo
 @app.exception_handler(DatasetNotFoundError)
 @app.exception_handler(RunNotFoundError)
 @app.exception_handler(ModelNotFoundError)
+@app.exception_handler(SessionNotFoundError)
 def not_found(_: Request, error: Exception) -> JSONResponse:
     """Answer requests for something that does not exist or was deleted."""
     return JSONResponse({"detail": str(error)}, status_code=404)
 
 
 @app.exception_handler(QueueFullError)
+@app.exception_handler(TooManySessionsError)
 def queue_full(_: Request, error: Exception) -> JSONResponse:
-    """Answer when too many runs are already waiting."""
+    """Answer when too many runs or sessions are already waiting."""
     return JSONResponse({"detail": str(error)}, status_code=429)
+
+
+@app.exception_handler(SessionConflictError)
+def conflict(_: Request, error: Exception) -> JSONResponse:
+    """Answer requests that come too late, or contradict an earlier one."""
+    return JSONResponse({"detail": str(error)}, status_code=409)
 
 
 @app.exception_handler(database.SQLAlchemyError)

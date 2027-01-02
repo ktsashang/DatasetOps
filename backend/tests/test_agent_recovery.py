@@ -161,8 +161,17 @@ def test_used_time_survives_a_restart(llm, monkeypatch, fields):
 
 def test_tool_calls_of_an_earlier_server_count(llm, monkeypatch):
     llm.always = tool_answer(call("profile"), call("profile"), call("profile"), call("profile"))
+    original = agent_graph.AgentGraph.run_tool
+
+    @functools.wraps(original)
+    def crash_after_the_llm_called_tools(self, state):
+        result = original(self, state)
+        if llm.bodies:  # the server runs a tool by itself before it asks the LLM
+            raise agent_graph.AgentStopped
+        return result
+
     with monkeypatch.context() as patch:
-        stop_during(patch, "run_tool")
+        patch.setattr(agent_graph.AgentGraph, "run_tool", crash_after_the_llm_called_tools)
         with app() as first:
             session_id = start(first, use_llm=True)
             wait_until(lambda: not first.app.state.agent_worker.is_running)
@@ -173,7 +182,8 @@ def test_tool_calls_of_an_earlier_server_count(llm, monkeypatch):
     with app() as second:
         session = reach(second, session_id, "waiting_for_approval")
 
-    assert len(steps(session, "tool_call")) == 6 and session["method"] == "llm"
+    chosen = [step["details"]["chosen_by"] for step in session["steps"] if step["kind"] == "tool_call"]
+    assert chosen.count("llm") == 6 and session["method"] == "llm"
 
 
 # Checkpoints

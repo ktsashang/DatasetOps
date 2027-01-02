@@ -33,10 +33,7 @@ BEFORE_TRAINING = ("investigating", "waiting_for_approval", "applying", "waiting
 WORKING = ("investigating", "applying", "waiting_for_queue", "training", "explaining")
 LLM_PROPOSALS = "llm_proposed"
 CREATED = "created"
-LLM_TEXT_REFUSED = (
-    "The text of the LLM had a number, a link, an unknown placeholder or unusual characters, "
-    "so rules wrote the explanation."
-)
+PROPOSED, EXPLAINED = "proposed", "explained"
 
 
 class SessionNotFoundError(LookupError):
@@ -282,15 +279,20 @@ def llm_requests(session_id: str) -> list[AgentLLMRequest]:
 # Proposals and decisions
 
 
-def save_proposals(session_id: str, proposals: list[dict[str, Any]]) -> None:
-    """Store the proposals and wait for the user, in one transaction."""
+def save_proposals(
+    session_id: str, proposals: list[dict[str, Any]], refused: list[dict[str, Any]]
+) -> None:
+    """Store the proposals and wait for the user, in one transaction.
+
+    ``refused`` says which suggestions of the LLM are not among them, and why.
+    """
     with write_session() as session:
         must_change(session, session_id, ("investigating",), status="waiting_for_approval")
         for position, proposal in enumerate(proposals):
             session.add(AgentProposal(
                 id=uuid.uuid4().hex, session_id=session_id, position=position, **proposal
             ))
-        add_step(session, session_id, "proposed", {"proposals": len(proposals)})
+        add_step(session, session_id, PROPOSED, {"proposals": len(proposals), "refused": refused})
 
 
 def _proposals(session: Session, session_id: str) -> list[AgentProposal]:
@@ -390,18 +392,18 @@ def start_step(session_id: str, expected: str, status: str | None, name: str, **
 
 
 def save_explanation(
-    session_id: str, text: str, source: str, error: str | None, was_refused: bool
+    session_id: str, text: str, source: str, error: str | None, note: str | None
 ) -> None:
-    """Store the explanation and end the session. Say so if the LLM's text was refused."""
+    """Store the explanation and end the session. ``note`` says why the LLM's is not used."""
     with write_session() as session:
         must_change(
             session, session_id, ("explaining",), explanation=text, explanation_source=source,
             status="failed" if error else "succeeded", error=error, finished_at=utc_now(),
         )
         details = {"source": source}
-        if was_refused:
-            details["reason"] = LLM_TEXT_REFUSED
-        add_step(session, session_id, "explained", details)
+        if note:
+            details["reason"] = note
+        add_step(session, session_id, EXPLAINED, details)
 
 
 # Views
@@ -441,10 +443,17 @@ def _describe_proposal(proposal: AgentProposal) -> dict[str, Any]:
         "rows_to_remove": proposal.evidence.get("duplicate_count"),
         "reason": proposal.reason,
         "reason_source": proposal.reason_source,
+        "found_by": proposal.found_by,
         "evidence": proposal.evidence,
         "decision": proposal.decision,
         "decided_at": _time(proposal.decided_at),
     }
+
+
+def _details(steps: list[AgentStep], name: str) -> dict[str, Any]:
+    """Return the details of a step of the workflow. A tool call can have the same name."""
+    found = (step.details for step in steps if step.kind == "step" and step.name == name)
+    return next(found, None) or {}
 
 
 def view(session_id: str) -> dict[str, Any]:
@@ -453,7 +462,7 @@ def view(session_id: str) -> dict[str, Any]:
         found = _find(session, session_id)
         steps = session.scalars(
             select(AgentStep).where(AgentStep.session_id == session_id).order_by(AgentStep.id)
-        )
+        ).all()
         requests = session.scalars(
             select(AgentLLMRequest)
             .where(AgentLLMRequest.session_id == session_id)
@@ -465,7 +474,9 @@ def view(session_id: str) -> dict[str, Any]:
             "llm_server": agreed[0] if agreed else None,
             "explanation": found.explanation,
             "explanation_source": found.explanation_source,
+            "explanation_note": _details(steps, EXPLAINED).get("reason"),
             "proposals": [_describe_proposal(item) for item in _proposals(session, session_id)],
+            "refused_suggestions": _details(steps, PROPOSED).get("refused", []),
             "steps": [
                 {
                     "kind": step.kind, "name": step.name, "details": step.details,

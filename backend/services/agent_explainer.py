@@ -43,24 +43,41 @@ NUMBER_WORD = re.compile(
     ")+s?"
 )
 ROMAN_NUMBER = re.compile(r"\b[IVXLCDM]{2,}\b")
+# Hyphens and spaces that forbid a line break. LLMs write them in ordinary words. Only these
+# are replaced: normalizing the text (NFKC) would also turn "\u00bd" into digits.
+PLAIN_CHARACTERS = str.maketrans({"\u2010": "-", "\u2011": "-", "\u00a0": " ", "\u202f": " "})
 
 
-def _breaks_a_rule(text: str, limit: int) -> bool:
-    """Return whether a text has a number, a link or an unusual character."""
+def use_plain_characters(text: str) -> str:
+    """Replace unusual hyphens and spaces. Everything else the LLM wrote stays."""
+    return text.translate(PLAIN_CHARACTERS)
+
+
+def _find_problem(text: str, limit: int) -> str | None:
+    """Return which rule a text breaks, or None. The answer never quotes the text."""
     words = re.findall(r"[a-z]+", text.lower())
-    return (
-        not text.strip()
-        or len(text) > limit
-        or not ALLOWED_TEXT.fullmatch(text)
-        or LINK.search(text) is not None
-        or ROMAN_NUMBER.search(text) is not None
+    if not text.strip():
+        return "it had no words"
+    if len(text) > limit:
+        return "it was too long"
+    if "{" in text or "}" in text:
+        return "it used a placeholder that is unknown, has no value or is in the wrong place"
+    if LINK.search(text):
+        return "it contained a link"
+    if (
+        any(character.isnumeric() for character in text)
+        or ROMAN_NUMBER.search(text)
         or any(NUMBER_WORD.fullmatch(word) for word in words)
-    )
+    ):
+        return "it contained a number or a word for a number"
+    if not ALLOWED_TEXT.fullmatch(text):
+        return "it contained a character that is not allowed"
+    return None
 
 
 def check_reason(text: str) -> bool:
     """Return whether the LLM's reason for an action may be shown."""
-    return not _breaks_a_rule(text, MAX_REASON_LENGTH)
+    return _find_problem(text, MAX_REASON_LENGTH) is None
 
 
 def _number(value: float | int | None) -> str | None:
@@ -86,15 +103,25 @@ def placeholder_values(run: dict[str, Any], removed_rows: int) -> dict[str, str 
     }
 
 
-def fill_explanation(text: str, run: dict[str, Any], removed_rows: int) -> str | None:
-    """Put the stored results into the LLM's text. Return None if it breaks a rule."""
+def check_explanation(
+    text: str, run: dict[str, Any], removed_rows: int
+) -> tuple[str | None, str | None]:
+    """Put the stored results into the LLM's text.
+
+    Returns the finished text, or None and which rule it breaks.
+    """
+    text = use_plain_characters(text)
     values = placeholder_values(run, removed_rows)
-    if any(values.get(name) is None for name in PLACEHOLDER.findall(text)):
-        return None
-    # What is left has no braces, so a broken placeholder is refused here too.
-    if _breaks_a_rule(PLACEHOLDER.sub("", text) + " ", MAX_EXPLANATION_LENGTH):
-        return None
-    return PLACEHOLDER.sub(lambda match: values[match[1]], text).strip()
+    # A placeholder without a value keeps its braces, so it is refused like a broken one.
+    rest = PLACEHOLDER.sub(lambda match: match[0] if values.get(match[1]) is None else "", text)
+    if problem := _find_problem(rest + " ", MAX_EXPLANATION_LENGTH):
+        return None, problem
+    return PLACEHOLDER.sub(lambda match: values[match[1]], text).strip(), None
+
+
+def fill_explanation(text: str, run: dict[str, Any], removed_rows: int) -> str | None:
+    """Return the LLM's text with the stored results, or None if it breaks a rule."""
+    return check_explanation(text, run, removed_rows)[0]
 
 
 def _count(number: int, noun: str, verb: bool = False) -> str:

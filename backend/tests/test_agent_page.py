@@ -98,3 +98,23 @@ def test_only_the_main_buttons_are_filled(page):
 def test_open_session_is_named_in_plain_text(page):
     assert 'button(s.session_id === opened?.id ? "Shown"' not in page
     assert 's.session_id === opened?.id ? "Shown" : button("Open"' in page
+
+
+def test_page_says_who_found_a_proposal(page):
+    for text in ("Found by the LLM", "Found by rules", "Found by both"):
+        assert text in page
+
+
+def test_refused_suggestions_are_a_closed_list_under_the_proposals(page):
+    assert re.search(
+        r'<details id="refusedDetails" hidden><summary>Suggestions the app refused</summary><ul id="refused">', page
+    )
+    assert page.index('id="proposals"') < page.index('id="refusedDetails"') < page.index('id="applyAgent"')
+
+
+def test_page_says_why_rules_wrote_the_explanation(page):
+    assert "explanation_note" in page and "Rules in this app wrote this explanation." in page
+
+
+def test_one_suggested_change_is_not_written_as_many(page):
+    assert '"suggested change is"' in page and '"suggested changes are"' in page

@@ -21,6 +21,8 @@ from services.training_planner import plan_training
 
 MAX_NAME_LENGTH = 60
 MAX_LISTED_COLUMNS = 100
+# An LLM is never told about more columns than this. Rules look at every column.
+MAX_COLUMNS_SENT = 60
 DUPLICATE_NOTE = "NA and empty cells count as the same."
 
 ColumnId = Annotated[str, StringConstraints(strict=True, pattern=r"^c[1-9][0-9]{0,6}$")]
@@ -148,6 +150,13 @@ def _name_by_id(warning: str, ids: dict[str, Any]) -> str:
     return f"{column_id}{warning[len(name):]}"
 
 
+def cut_plan(plan: dict[str, Any], max_columns: int | None) -> dict[str, Any]:
+    """Return a result of training_plan with only the first columns and warnings."""
+    return {
+        **plan, **_cut_off(plan["columns"], max_columns), "warnings": plan["warnings"][:max_columns],
+    }
+
+
 def _training_plan(
     df: pd.DataFrame, target: str, task_type: str | None, arguments: PlanInput,
     max_columns: int | None,
@@ -166,11 +175,11 @@ def _training_plan(
         }
         for column_id, column in zip(ids, plan["columns"])
     ]
-    return {
+    return cut_plan({
         **_pick(plan, "task_type", "labelled_rows", "model_inputs"),
-        **_cut_off(rows, max_columns),
-        "warnings": [_name_by_id(text, ids) for text in plan["general_warnings"]][:max_columns],
-    }
+        "columns": rows,
+        "warnings": [_name_by_id(text, ids) for text in plan["general_warnings"]],
+    }, max_columns)
 
 
 def check_arguments(name: str, arguments: Any) -> NoInput:
@@ -205,7 +214,7 @@ def run_tool(
 
 
 def describe_overview(dataset_id: str, target_column: str, max_columns: int) -> dict[str, Any]:
-    """Return the only thing an LLM learns without a tool: the names of the columns."""
+    """Return the names of the columns. No tool result has them, so an LLM gets them here."""
     df = read_dataset(dataset_id).dataframe
     ids = column_ids(df.columns)
     rows = [{"id": column_id, "name": clean_name(name)} for column_id, name in ids.items()]

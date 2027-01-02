@@ -78,6 +78,7 @@ pre{max-height:20rem;overflow:auto;margin:.25rem 0 1rem;padding:.5rem;border:1px
 <div id="sessionBody" hidden>
 <p id="sessionMethod"></p>
 <h4>Suggested changes</h4><div id="proposals"></div>
+<details id="refusedDetails" hidden><summary>Suggestions the app refused</summary><ul id="refused"></ul></details>
 <p id="decisionHint" role="status"></p>
 <p id="rejectNote">Rejecting everything still trains a model, with the original dataset and the recommended columns. To train nothing, cancel.</p>
 <div><button id="applyAgent" disabled>Apply and train</button> <button class="outlined" id="cancelAgent" disabled>Cancel without training</button></div>
@@ -793,11 +794,11 @@ function openSession(id, moveFocus = true) {
   opened = { id, view: null, run: null, choices: loadChoices(id), boxes: new Map(), stale: true, wasActive: false };
   agentVersion++;
   history.replaceState(null, "", "#session=" + id);  // so that a refresh comes back here
-  for (const name of ["agentSteps", "proposals", "sent", "agentScores", "agentLeaderboard"]) $(name).replaceChildren();
+  for (const name of ["agentSteps", "proposals", "refused", "sent", "agentScores", "agentLeaderboard"]) $(name).replaceChildren();
   for (const name of ["decisionMsg", "decisionHint", "agentResultMsg"]) say(name, "");
   $("sessionBody").hidden = $("agentResult").hidden = $("sessionAge").hidden = true;
   $("session").className = "";
-  $("sentDetails").open = false;
+  $("sentDetails").open = $("refusedDetails").open = false;
   $("sessionTitle").textContent = "Session";
   say("sessionMsg", "Loading the session…");
   updateSessionButtons();
@@ -853,7 +854,7 @@ const STEPS = {
   investigation_started: () => "The investigation started.",
   switched_to_rules: d => "Changed from the LLM to rules. " + d.reason,
   llm_proposed: d => `The LLM suggested ${d.actions.length} changes. The app checked each one.`,
-  proposed: d => !d.proposals ? "No changes suggested." : `${d.proposals} suggested changes are ready for your decision.`,
+  proposed: d => !d.proposals ? "No changes suggested." : `${d.proposals} ${d.proposals === 1 ? "suggested change is" : "suggested changes are"} ready for your decision.`,
   decided: d => `You approved ${d.approved} and rejected ${d.rejected}.`,
   applied: d => d.removed_rows ? `Made a new dataset without ${d.removed_rows} duplicate rows. The original is unchanged.` : "No rows were removed, so the original dataset is used.",
   queue_was_full: () => "The training queue was full.",
@@ -879,6 +880,13 @@ function describeAction(proposal) {
   return (proposal.action === "include_column" ? "Use this column: " : "Train without this column: ") + proposal.column;
 }
 
+const FOUND_BY = { llm: "Found by the LLM", rules: "Found by rules", both: "Found by both" };
+const REFUSED_ACTIONS = { remove_duplicates: "Remove duplicate rows", include_column: "Use a column", exclude_column: "Train without a column" };
+// Every text here was written by the app. The LLM's own words are only in "What was sent to the LLM".
+function describeRefused({ action, column, reason }) {
+  return [`${REFUSED_ACTIONS[action] ?? "Another suggestion"}${column === null ? "" : ": " + column}. ${reason}`];
+}
+
 function describeFact(value) {
   if (value === null || value === "") return "–";
   return typeof value === "boolean" ? (value ? "Yes" : "No") : typeof value === "object" ? JSON.stringify(value) : String(value);
@@ -893,6 +901,8 @@ function addProposal(mine, proposal, number) {
   }
   const scroll = element("div", facts);
   scroll.className = "scroll";
+  const finder = FOUND_BY[proposal.found_by];  // older sessions did not record it
+  if (finder) box.append(element("p", element("strong", finder)));
   box.append(element("p", proposal.reason),
     element("p", proposal.reason_source === "llm" ? "This reason was written by the LLM. Compare it with the evidence." : "This reason was written by rules in this app."),
     element("details", element("summary", "Evidence"), scroll));
@@ -971,13 +981,16 @@ function paintSession(mine, sessions) {
     $("stepsDetails").open = mine.works = works;
   }
   paintProposals(mine);
+  updateList("refused", view.refused_suggestions, describeRefused);
+  $("refusedDetails").hidden = !view.refused_suggestions.length;
   updateSessionButtons();
 
   $("agentResult").hidden = !view.explanation;
   if (view.explanation) {
     $("explanation").textContent = view.explanation;
     $("explanationSource").textContent = view.explanation_source === "llm"
-      ? "The LLM wrote these sentences. The app filled in every number, and adds the sentence about duplicate rows if there is one." : "Rules in this app wrote this explanation.";
+      ? "The LLM wrote these sentences. The app filled in every number, and adds the sentence about duplicate rows if there is one."
+      : "Rules in this app wrote this explanation." + (view.explanation_note ? " " + view.explanation_note : "");
   }
   if (hasEnded(view) && run && !mine.resultShown) {
     mine.resultShown = true;

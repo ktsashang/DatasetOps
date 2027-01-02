@@ -31,7 +31,8 @@ td label{display:flex;gap:.4rem;margin:0;font-weight:400;white-space:nowrap}
 <div><button id="reset" hidden>Reset to recommended</button> <button id="retry" hidden>Try again</button></div>
 <p id="planState" role="status"></p><div class="scroll" id="planModels"></div>
 <div><button id="save" disabled>Train and save model</button></div>
-<p id="trainMsg" role="status"></p><div class="scroll" id="scores"></div>
+<p id="trainMsg" role="status"></p><div class="scroll" id="scores"></div><div class="scroll" id="leaderboard"></div>
+<h3>Recent runs</h3><p id="runsMsg" role="status"></p><div class="scroll" id="runs"></div>
 
 <h2>2. Predict</h2>
 <h3>Saved models</h3><p id="modelMsg" role="status"></p><div class="scroll" id="models"></div>
@@ -92,13 +93,16 @@ const hasTarget = () => !$("target").disabled && $("target").selectedIndex > 0;
 
 let source = null;  // the data to train on, or null
 let shown = null;  // the source and fields of the plan on screen, or null if it is not up to date
-let training = false;
-function updateSave() { $("save").disabled = !shown || training; }
+let training = false;  // whether a request to train has not been answered yet
+// The background run whose status and result are on screen, or null. Its "choose" says
+// whether its model is selected for predictions, and "done" that the result is shown.
+let watched = null;
+function updateSave() { $("save").disabled = !shown || training || Boolean(watched?.started && !watched.done); }
 
 let planRun = 0;  // a late plan or training result must not appear under a newer selection
 function selectionChanged(newColumns) {
   planRun++;
-  shown = null;
+  shown = watched = null;  // a background run goes on, and stays in the table of runs
   updateSave();
   if (newColumns) {
     included.clear();
@@ -107,7 +111,7 @@ function selectionChanged(newColumns) {
     $("planColumns").replaceChildren();
     say("planMsg", "");
   }
-  for (const id of ["planModels", "scores"]) $(id).replaceChildren();
+  for (const id of ["planModels", "scores", "leaderboard"]) $(id).replaceChildren();
   say("planState", "");
   say("trainMsg", training ? "Waiting for the earlier training to end. Its result will not be shown." : "");
   $("reset").hidden = !hasTarget();
@@ -293,31 +297,135 @@ $("keep").onclick = async () => {
   $("keep").disabled = false;
 };
 
+const words = name => name.replaceAll("_", " ");
+function clearResult() {
+  watched = null;
+  for (const id of ["scores", "leaderboard"]) $(id).replaceChildren();
+}
+
 $("save").onclick = async () => {
   if (!shown || training) return;
-  const run = planRun;
+  const run = planRun, { data, fields } = shown;
   training = true;
+  clearResult();
   updateSave();
-  $("scores").replaceChildren();
-  say("trainMsg", "Training. This can take a few seconds…");
+  // Only saved datasets train in the background. Any other file would have to be stored.
+  say("trainMsg", data.datasetId ? "Adding the run to the queue…" : "Training. This can take a few seconds…");
   try {
-    const saved = (await send("save-model", shown.data, shown.fields)).saved_model;
-    if (run === planRun) showSaved(saved);
-    await showModels();
+    if (data.datasetId) await startRun(run, data, fields);
+    else {
+      const saved = (await send("save-model", data, fields)).saved_model;
+      if (run === planRun) {
+        clearResult();
+        chooseModel(saved.model_id);
+        showResult({ ...saved, status: "succeeded", dataset_name: data.file.name, target_column: fields.target_column, metrics: saved.test_metrics });
+      }
+      await showModels();
+    }
   } catch (error) { if (run === planRun) say("trainMsg", error.message, true); }
   training = false;
   updateSave();
-  if (run !== planRun) say("trainMsg", "");
+  if (run !== planRun && !watched) say("trainMsg", "");
+  if (!data.datasetId) pollRuns();  // direct training is in the history too
 };
 
-function showSaved(saved) {
-  const kind = saved.task_type === "classification" ? "a category" : "a number";
-  const unused = saved.excluded_columns.map(c => `Column not used: ${c.column_name}. ${c.reason}`);
-  chosenModel = saved.model_id;
+async function startRun(run, data, fields) {
+  const body = new FormData();
+  for (const [key, value] of Object.entries({ dataset_id: data.datasetId, ...fields }))
+    for (const item of [value].flat()) body.append(key, item);
+  const id = (await call("/runs", { method: "POST", body })).run_id;
+  if (run === planRun) watch(id, { started: true, choose: true });
+  pollRuns();
+}
+
+// Every result names its file and target, so it cannot be mistaken for another one.
+function showResult(run) {
+  const about = `${run.dataset_name}, target ${run.target_column}`;
+  const unused = (run.excluded_columns ?? []).map(c => `Column not used: ${c.column_name}. ${c.reason}`);
+  if (run.status === "failed") say("trainMsg", `Training failed for ${about}.\n${run.error}`, true);
+  else say("trainMsg", [`Result for ${about}.`,
+    `${run.model_id ? "Saved model" : "Best model"}: ${words(run.best_model)}, predicting ${run.task_type === "classification" ? "a category" : "a number"}.`,
+    "New data needs these columns: " + run.features_used.join(", ") + ".", ...unused, ...run.warnings].join("\n"));
+  const guess = run.simple_guess_metrics;
+  if (run.metrics) table("scores", ["Score on unseen test rows", words(run.best_model), "Simple guess"],
+    Object.entries(run.metrics).map(([name, value]) => [words(name), value, guess?.[name]]));
+  if (run.leaderboard) table("leaderboard", ["Model", "Average score in cross-validation", "Spread"],
+    run.leaderboard.map(row => [words(row.model), row.mean_score, row.score_spread]));
+}
+
+function watch(id, settings = {}) {
+  clearResult();
+  watched = { id, ...settings };
+  updateSave();
+}
+
+const isActive = r => r.status === "queued" || r.status === "running";
+const statusText = r => r.status === "queued" ? "Queued" : r.status === "running" ? `Running: ${r.current_step ?? "starting"}` : r.status === "failed" ? "Failed" : "Succeeded";
+let paintedRuns = "";
+let knownModels = "";
+
+// One request shows all runs. Older ones than the last 10 are left out, unless active.
+async function refreshRuns() {
+  const { runs } = await call("/runs", { signal: AbortSignal.timeout(10000) });
+  if (!paintedRuns && !watched && !hasTarget()) {  // after a page refresh, follow the run that is still going
+    const going = runs.find(r => r.status === "running") ?? runs.findLast(isActive);
+    if (going) watch(going.run_id, { choose: true });
+  }
+  const recent = runs.filter((r, i) => i < 10 || isActive(r)), painted = JSON.stringify(recent);
+  if (painted !== paintedRuns) {  // an unchanged table keeps the keyboard focus
+    table("runs", ["Added", "File", "Target", "Status", "Best model", "Score", ""], recent.map(r => [
+      when(r.created_at), r.dataset_name, r.target_column, statusText(r) + (r.error ? ". " + r.error : ""), r.best_model ? words(r.best_model) : "–",
+      r.score === null ? "–" : `${r.score} (${words(r.score_name)})`,
+      button("Show", `Show the run for ${r.target_column} in ${r.dataset_name}, added ${when(r.created_at)}`, () => { watch(r.run_id); say("trainMsg", "Loading the run…"); pollRuns(); })]));
+    if (!recent.length) $("runs").replaceChildren("No runs yet.");
+    paintedRuns = painted;
+  }
+  const mine = watched, r = mine && runs.find(item => item.run_id === mine.id);
+  if (r && isActive(r)) say("trainMsg", `${statusText(r)}. ${r.dataset_name}, target ${r.target_column}.\nYou can leave or refresh this page.`);
+  else if (r && !mine.done) {
+    const { run } = await call("/runs/" + mine.id, { signal: AbortSignal.timeout(10000) });
+    if (mine === watched) {
+      mine.done = true;
+      if (run.model_id && !run.model_deleted && mine.choose) chooseModel(run.model_id);
+      showResult(run);
+      updateSave();
+    }
+  }
+  const models = runs.filter(item => item.model_id).map(item => item.model_id).join();
+  if (models !== knownModels) await showModels();
+  knownModels = models;
+  return runs.some(isActive);
+}
+
+// Only one loop runs. A call during a request makes it ask once more, because that
+// answer can be older than the new run.
+let polling = false, askAgain = false;
+async function pollRuns() {
+  askAgain = true;
+  if (polling) return;
+  polling = true;
+  let lost = false;
+  while (askAgain) {
+    askAgain = false;
+    try {
+      const active = await refreshRuns();
+      if (lost) say("runsMsg", "");
+      lost = false;
+      if (!active) continue;
+    } catch (error) {
+      lost = true;
+      // The browser reports a missing connection as a TypeError, and a server error has its own text.
+      say("runsMsg", error instanceof TypeError || error.name === "TimeoutError" ? "Connection lost. Trying again…" : error.message + " Trying again…", true);
+    }
+    askAgain = true;
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  polling = false;
+}
+
+function chooseModel(id) {
+  chosenModel = id;
   predictionChanged();
-  say("trainMsg", [`Saved model: ${saved.model.replaceAll("_", " ")}, predicting ${kind}.`,
-    "New data needs these columns: " + saved.required_columns.join(", ") + ".", ...unused, ...saved.warnings].join("\n"));
-  table("scores", ["Score on unseen test rows", "Value"], Object.entries(saved.test_metrics));
 }
 
 let predictRun = 0;  // late predictions must not appear under a newer file or model
@@ -347,7 +455,7 @@ async function showModels() {
       choice.disabled = m.file_missing;
       choice.checked = m.model_id === chosenModel;
       choice.setAttribute("aria-label", "Use " + name);
-      choice.onchange = () => { chosenModel = m.model_id; predictionChanged(); };
+      choice.onchange = () => { if (watched) watched.choose = false; chooseModel(m.model_id); };
       const score = m.score === null ? "–" : `${m.score} (${m.score_name.replaceAll("_", " ")})`;
       return [choice, target + (m.file_missing ? " (file is missing)" : ""), m.model_type?.replaceAll("_", " ") ?? "–", score,
         when(m.created_at), megabytes(m.file_size_bytes),
@@ -385,4 +493,5 @@ $("predict").onclick = async () => {
 
 showDatasets();
 showModels();
+pollRuns();
 </script></body></html>

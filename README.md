@@ -47,6 +47,7 @@ in a database. The CSV and model files stay on disk in `backend/datasets/` and
 | `POST /datasets`, `GET /datasets` | Save a CSV, or list the saved ones |
 | `GET /datasets/{id}`, `DELETE /datasets/{id}` | View or delete a dataset |
 | `POST /datasets/{id}/plan`, `/train-baseline`, `/compare-models`, `/save-model` | Same as the endpoints that take a file |
+| `POST /runs` | Train a saved dataset in the background |
 | `GET /runs`, `GET /runs/{id}` | List the training history, or view one run |
 | `GET /models`, `DELETE /models/{id}` | List or delete models |
 
@@ -61,6 +62,9 @@ in a database. The CSV and model files stay on disk in `backend/datasets/` and
   is ever deleted automatically.
 - **Older models**, saved before there was a database, still predict by their ID. They
   are listed by date and size only, because the app does not open a model to list it.
+
+- **Damaged models**: if a model file is cut off or is not a model, prediction answers
+  with status 400 and asks you to train again. Not every changed byte can be noticed.
 
 There are no user accounts. Anyone who can reach the server can see and delete
 everything, so do not put it on a public network.
@@ -81,6 +85,35 @@ from `backend/` and check it before you use it:
 ```bash
 alembic revision --autogenerate -m "describe the change"
 ```
+
+## Background training
+
+`POST /runs` takes `dataset_id` and the same form fields as `save-model`. It checks them,
+answers with status 202 and a `run_id`, and trains later. `GET /runs/{run_id}` then shows
+the `status` (`queued`, `running`, `succeeded` or `failed`), the `current_step`, and the
+result or an error message. The web page does this for saved datasets. A file that is not
+saved still trains directly, because the background would need a stored copy.
+
+- **One at a time:** one worker thread inside the app trains the runs in order. Ten more
+  can wait. After that, the answer is status 429.
+- **Refused requests** create no run: 400 for choices that training would refuse, 404 for an
+  unknown dataset, and 422 for a missing field or an unknown `task_type`.
+- **Ctrl+C** stops the server within about 5 seconds and marks the unfinished runs as
+  failed. A model that is being saved may finish first. If the disk or database hangs, or
+  the server is killed, the next start marks the runs and removes their incomplete files.
+- **Direct training cannot be stopped this way.** With the endpoints under `/datasets`, the
+  server finishes the request first, so Ctrl+C can take as long as the training.
+- **Database errors** do not stop the worker. If a result cannot be saved, its model file is
+  removed and the run is marked as failed as soon as the database works again.
+
+**Use a single server process.** The queue works with one worker only, so do not use
+`--workers`. At startup the app locks its `backend/` folder, and a second copy stops with
+"DatasetOps is already running". The lock ends with the process, even if it is killed. It
+only notices copies in the same folder: never let two folders or computers share one
+database.
+
+**On Windows there is no lock.** The app starts with a warning instead. Do not start it
+twice, because the second copy would mark the training runs of the first one as failed.
 
 ## Identifier handling
 

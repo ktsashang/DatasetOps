@@ -138,7 +138,7 @@ class TrainingRun(Base):
     dataset_id: Mapped[str | None] = mapped_column(ForeignKey("datasets.id"), index=True)
     dataset_name: Mapped[str]
     kind: Mapped[str] = mapped_column(String(20))  # baseline, compare or save
-    status: Mapped[str] = mapped_column(String(20))  # succeeded or failed
+    status: Mapped[str] = mapped_column(String(20))  # queued, running, succeeded or failed
     target_column: Mapped[str]
     requested_task_type: Mapped[str | None] = mapped_column(String(20))
     task_type: Mapped[str | None] = mapped_column(String(20))
@@ -154,6 +154,7 @@ class TrainingRun(Base):
     simple_guess_metrics: Mapped[dict[str, Any] | None]
     warnings: Mapped[list[Any] | None]
     error: Mapped[str | None]
+    current_step: Mapped[str | None]  # only background runs have steps
     created_at: Mapped[datetime]
     started_at: Mapped[datetime | None]
     finished_at: Mapped[datetime | None]

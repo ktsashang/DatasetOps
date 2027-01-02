@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from services import database
+from services import database, predictor, training_worker
 from services.csv_service import (
     CSVFileTooLargeError,
     CSVServiceError,
@@ -39,15 +39,22 @@ from services.duplicate_handler import (
     remove_duplicate_rows,
 )
 from services.target_analyzer import analyze_target
-from services.model_trainer import NoUsableColumnsError, train_baseline_model
+from services.model_trainer import (
+    NoUsableColumnsError,
+    prepare_training_data,
+    train_baseline_model,
+)
 from services.model_comparer import compare_models
 from services.run_store import (
+    QueueFullError,
     RunNotFoundError,
     UnexpectedTrainingError,
     list_runs,
+    queue_run,
     train_and_record,
     view_run,
 )
+from services.storage_lock import hold_storage
 from services.training_planner import describe_columns, plan_training
 from services.predictor import (
     ModelNotFoundError,
@@ -64,19 +71,38 @@ logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def prepare_database(_: FastAPI) -> AsyncIterator[None]:
-    """Apply migrations before the first request. An error stops the app."""
-    await run_in_threadpool(database.run_migrations)
-    yield
-    await run_in_threadpool(database.close_engine)
+async def prepare_storage(app: FastAPI) -> AsyncIterator[None]:
+    """Prepare the database and start the worker. An error stops the app.
+
+    The lock comes first, because the server only notices that its port is taken after
+    this. A second copy must not repair what the first one is still working on.
+    """
+    lock = await run_in_threadpool(hold_storage, predictor.MODEL_DIR.parent)
+    worker_ended = True
+    try:
+        await run_in_threadpool(database.run_migrations)
+        await run_in_threadpool(training_worker.clean_up)
+        app.state.worker = training_worker.TrainingWorker()
+        app.state.worker.start()
+        try:
+            yield
+        finally:
+            worker_ended = await run_in_threadpool(app.state.worker.stop)
+            await run_in_threadpool(database.close_engine)
+    finally:
+        # A thread that is still training keeps the lock until the process ends.
+        if worker_ended:
+            lock.release()
 
 
 app = FastAPI(
     title="DatasetOps API",
     description="Agentic AI Development Workspace",
     version="0.2.0",
-    lifespan=prepare_database,
+    lifespan=prepare_storage,
 )
+# Replaced by a new worker at every start.
+app.state.worker = training_worker.TrainingWorker()
 
 
 @app.middleware("http")
@@ -98,6 +124,12 @@ async def hide_unexpected_errors(request: Request, call_next: Callable) -> Respo
 def not_found(_: Request, error: Exception) -> JSONResponse:
     """Answer requests for something that does not exist or was deleted."""
     return JSONResponse({"detail": str(error)}, status_code=404)
+
+
+@app.exception_handler(QueueFullError)
+def queue_full(_: Request, error: Exception) -> JSONResponse:
+    """Answer when too many runs are already waiting."""
+    return JSONResponse({"detail": str(error)}, status_code=429)
 
 
 @app.exception_handler(database.SQLAlchemyError)
@@ -537,6 +569,25 @@ async def compare_saved_dataset_models(dataset_id: str, choices: Choices):
 async def save_saved_dataset_model(dataset_id: str, choices: Choices):
     csv_file = await run_in_threadpool(read_dataset, dataset_id)
     return await save_model(csv_file, choices, dataset_id)
+
+
+@app.post("/runs", status_code=202, tags=["Runs"])
+async def add_run(request: Request, dataset_id: Annotated[str, Form()], choices: Choices):
+    """Train in the background. Ask GET /runs/{run_id} how far it is."""
+    csv_file = await run_in_threadpool(read_dataset, dataset_id)
+    try:
+        # The checks that training itself makes, so a refused choice creates no run.
+        await run_in_threadpool(
+            prepare_training_data, csv_file.dataframe, *choices.as_arguments()
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    run_id = await run_in_threadpool(
+        queue_run, *choices.as_arguments(), dataset_id=dataset_id, dataset_name=csv_file.filename
+    )
+    request.app.state.worker.wake()
+    return {"message": "Training was added to the queue.", "run_id": run_id, "status": "queued"}
 
 
 @app.get("/runs", tags=["Runs"])

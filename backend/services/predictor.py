@@ -1,5 +1,6 @@
 """Save the winning model on this computer and use it on new rows."""
 
+import logging
 import os
 import re
 import uuid
@@ -20,18 +21,27 @@ from services.data_type_utils import (
     read_amounts,
 )
 from services.date_features import date_format_label, describe_bad_dates, read_dates
-from services.errors import UserInputError
+from services.errors import UserInputError, describe_error
 from services.input_schema import (
     build_input_schema,
     find_new_columns,
     read_like_training,
     schema_for_older_model,
 )
-from services.model_comparer import _candidates, compare_models
+from services.model_comparer import _candidates, compare_models, ignore_step
 from services.model_trainer import _build_pipeline, prepare_training_data
 
 MODEL_DIR = Path(__file__).resolve().parent.parent / "models"
 MODEL_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
+# The names that write_atomically uses until a file is complete.
+TEMPORARY_NAME_PATTERN = re.compile(r"[0-9a-f]{32}\.[0-9a-f]{32}\.tmp")
+# What every version of the app has stored in a model file.
+MODEL_CONTENTS = {
+    "pipeline", "task_type", "model", "target_column", "features", "numeric",
+    "known_categories", "sklearn_version",
+}
+
+logger = logging.getLogger(__name__)
 
 
 class ModelNotFoundError(ValueError):
@@ -40,6 +50,16 @@ class ModelNotFoundError(ValueError):
     def __init__(self) -> None:
         super().__init__(
             "No saved model has that ID. It was deleted, or its file is missing."
+        )
+
+
+class DamagedModelError(ValueError):
+    """Raised when a model file exists but cannot be used."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This model cannot be used, because its file is damaged or incomplete. "
+            "Train the model again."
         )
 
 
@@ -83,26 +103,38 @@ def write_atomically(path: Path, write: Callable[[BinaryIO], object]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def remove_temporary_files(folder: Path) -> None:
+    """Delete what write_atomically left in a folder when the process was killed."""
+    for path in folder.glob("*.tmp"):
+        if TEMPORARY_NAME_PATTERN.fullmatch(path.name):
+            path.unlink(missing_ok=True)
+
+
 def _write_model(contents: dict, path: Path) -> None:
     """Save a model completely or not at all."""
     write_atomically(path, lambda file: joblib.dump(contents, file))
 
 
-def save_best_model(
+def fit_best_model(
     df: pd.DataFrame,
     target_column: str,
     task_type: str | None = None,
     include_columns: list[str] | None = None,
     exclude_columns: list[str] | None = None,
-) -> dict:
-    """Compare models, refit the winner on all labelled rows and save it."""
+    on_step: Callable[[str], None] = ignore_step,
+) -> tuple[dict, dict]:
+    """Compare models and refit the winner on all labelled rows, without saving it.
+
+    Returns the contents of the model file, and the result to show.
+    """
     comparison = compare_models(
-        df, target_column, task_type, include_columns, exclude_columns
+        df, target_column, task_type, include_columns, exclude_columns, on_step
     )
     best = comparison["best_model"]
     if best == "simple_guess":
         raise NoBetterThanGuessingError(comparison)
 
+    on_step("Training the best model on all rows")
     prepared = prepare_training_data(
         df, target_column, task_type, include_columns, exclude_columns
     )
@@ -115,31 +147,53 @@ def save_best_model(
     )
     pipeline.fit(features, prepared["target"])
 
-    model_id = uuid.uuid4().hex
-    MODEL_DIR.mkdir(exist_ok=True)
-    _write_model(
-        {
-            "pipeline": pipeline,
-            "task_type": prepared["task_type"],
-            "model": best,
-            "target_column": target_column,
-            "features": list(features.columns),
-            "numeric": prepared["numeric"],
-            "known_categories": {
-                name: set(features[name].dropna())
-                for name in prepared["categorical"]
-            },
-            "schema": build_input_schema(prepared, target_column),
-            "sklearn_version": sklearn.__version__,
+    contents = {
+        "pipeline": pipeline,
+        "task_type": prepared["task_type"],
+        "model": best,
+        "target_column": target_column,
+        "features": list(features.columns),
+        "numeric": prepared["numeric"],
+        "known_categories": {
+            name: set(features[name].dropna())
+            for name in prepared["categorical"]
         },
-        model_path(model_id),
-    )
-    return {
+        "schema": build_input_schema(prepared, target_column),
+        "sklearn_version": sklearn.__version__,
+    }
+    return contents, {
         **comparison,
-        "model_id": model_id,
         "model": best,
         "required_columns": [str(name) for name in features.columns],
     }
+
+
+def write_model_file(contents: dict, model_id: str) -> None:
+    """Store a fitted model under its ID."""
+    MODEL_DIR.mkdir(exist_ok=True)
+    _write_model(contents, model_path(model_id))
+
+
+def save_best_model(
+    df: pd.DataFrame,
+    target_column: str,
+    task_type: str | None = None,
+    include_columns: list[str] | None = None,
+    exclude_columns: list[str] | None = None,
+) -> dict:
+    """Compare models, refit the winner on all labelled rows and save it."""
+    contents, result = fit_best_model(
+        df, target_column, task_type, include_columns, exclude_columns
+    )
+    model_id = uuid.uuid4().hex
+    write_model_file(contents, model_id)
+    return {**result, "model_id": model_id}
+
+
+def _damaged(error: Exception) -> DamagedModelError:
+    """Log why a model cannot be used. The user never sees the original text."""
+    logger.error("A model file cannot be used: %s", describe_error(error))
+    return DamagedModelError()
 
 
 def _load(model_id: str) -> dict:
@@ -152,6 +206,13 @@ def _load(model_id: str) -> dict:
     except FileNotFoundError:
         # It was deleted by another request just now.
         raise ModelNotFoundError() from None
+    except Exception as error:
+        # A damaged file can cause almost any error. Only a disk problem has a number.
+        if isinstance(error, OSError) and error.errno:
+            raise
+        raise _damaged(error) from None
+    if not isinstance(saved, dict) or not MODEL_CONTENTS <= saved.keys():
+        raise DamagedModelError()
     if saved["sklearn_version"] != sklearn.__version__:
         raise ValueError("This model was saved with another scikit-learn version. Save it again.")
     if "schema" not in saved:
@@ -237,10 +298,16 @@ def predict_rows(model_id: str, df: pd.DataFrame) -> dict:
             features[name] = column
 
     pipeline = saved["pipeline"]
-    predicted = pipeline.predict(features)
-    if saved["task_type"] == "classification":
+    is_category = saved["task_type"] == "classification"
+    try:
+        predicted = pipeline.predict(features)
+        probabilities = pipeline.predict_proba(features) if is_category else []
+    except Exception as error:
+        # The features were checked above, so the cause is inside the model.
+        raise _damaged(error) from None
+    if is_category:
         answers = [str(value) for value in predicted]
-        confidence = [round(float(row.max()), 4) for row in pipeline.predict_proba(features)]
+        confidence = [round(float(row.max()), 4) for row in probabilities]
     else:
         answers = [round(float(value), 4) for value in predicted]
         confidence = [None] * len(answers)

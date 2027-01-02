@@ -105,17 +105,24 @@ def _standard_errors_above_guess(task_type: str, model_folds: list, guess_folds:
     return float(margin / error) if error else 0.0
 
 
+def ignore_step(step: str) -> None:
+    """Used when nobody wants to know how far training is."""
+
+
 def compare_models(
     df: pd.DataFrame,
     target_column: str,
     task_type: str | None = None,
     include_columns: list[str] | None = None,
     exclude_columns: list[str] | None = None,
+    on_step: Callable[[str], None] = ignore_step,
 ) -> dict:
     """Choose a model by cross-validation on training rows only.
 
     The simple guess wins unless the best model is clearly better than it.
+    ``on_step`` is told what happens next. An error that it raises stops the training.
     """
+    on_step("Preparing the data")
     prepared = prepare_training_data(
         df, target_column, task_type, include_columns, exclude_columns
     )
@@ -134,7 +141,8 @@ def compare_models(
 
     models = _candidates(task_type, len(x_train))
     leaderboard, answers = [], {name: [] for name in models}
-    for name, model in models.items():
+    for number, (name, model) in enumerate(models.items(), start=1):
+        on_step(f"Comparing models: {name.replace('_', ' ')} ({number} of {len(models)})")
         results = cross_val_score(
             _build_pipeline(model, numeric, categorical, dates),
             x_train,
@@ -161,6 +169,7 @@ def compare_models(
         pipeline.fit(x_train, y_train)
         return _scores(task_type, y_test, pipeline.predict(x_test))
 
+    on_step("Scoring on the test rows")
     metrics, guess_metrics = test_scores(best), test_scores("simple_guess")
 
     warnings = list(prepared["warnings"])

@@ -62,7 +62,9 @@ The developer is learning software engineering and aiml engineering. Explain imp
   - Training: model_trainer.py (select_features decides which columns are used, and
     _build_pipeline holds every fitted step), model_comparer.py, training_planner.py
   - Saved data: database.py (tables, sessions, migrations), dataset_store.py,
-    model_store.py, run_store.py (trains and records every run)
+    model_store.py, run_store.py (records every run and its status)
+  - Background training: training_worker.py (one thread that trains queued runs),
+    storage_lock.py (only one copy of the app per folder)
   - Errors: errors.py (UserInputError has a message that is safe to store)
   - Prediction: input_schema.py (how training read each column), predictor.py (saves
     models and predicts)
@@ -71,6 +73,7 @@ The developer is learning software engineering and aiml engineering. Explain imp
   app and ignored by Git
 - backend/static/index.html: the web page
 - backend/tests/: the test suite. conftest.py gives every test temporary storage.
+  server_app.py is the app for tests that start a real server process.
 - backend/benchmarks/: slow measurements that are not part of the tests
 - backend/sample_*.csv: small example files
 - requirements.txt: pinned dependencies
